@@ -309,16 +309,25 @@ fn the_zero_account_is_never_a_provider() {
     );
 }
 
+/// The vectors are generated for one program ID, while a release replaces `PROGRAM_ID` before it
+/// tests and publishes. So the two are checked apart: the seeds against the vectors' program, and
+/// `provider_account` against `PROGRAM_ID`.
 #[cfg(feature = "solana")]
 #[test]
 fn provider_accounts_are_the_program_pdas() {
     use molpha_verifier::solana::{provider_account, PROGRAM_ID};
+    use solana_pubkey::Pubkey;
+
+    let pda = |program: &Pubkey, id: u32| {
+        Pubkey::find_program_address(&[b"molpha_provider", &id.to_le_bytes()], program).0
+    };
 
     let vectors = parse();
-    assert_eq!(vectors.program, PROGRAM_ID.to_string());
-    assert_eq!(vectors.program_bytes, PROGRAM_ID.to_bytes());
-    for (id, account) in &vectors.providers {
-        assert_eq!(*account, provider_account(*id).to_bytes(), "provider {id}");
+    let program = Pubkey::new_from_array(vectors.program_bytes);
+    assert_eq!(vectors.program, program.to_string());
+    for (&id, account) in &vectors.providers {
+        assert_eq!(*account, pda(&program, id).to_bytes(), "provider {id}");
+        assert_eq!(provider_account(id), pda(&PROGRAM_ID, id), "provider {id}");
     }
 }
 
@@ -328,8 +337,8 @@ fn provider_accounts_are_the_program_pdas() {
 mod account_path {
     use super::*;
     use molpha_verifier::solana::{
-        registry_account_len, verify_attestation, verify_provenance, AccountError,
-        DISCRIMINATOR_LEN, PROGRAM_ID, REGISTRY_DISCRIMINATOR, REGISTRY_MEMBER_LEN,
+        provider_account, registry_account_len, verify_attestation, verify_provenance,
+        AccountError, DISCRIMINATOR_LEN, PROGRAM_ID, REGISTRY_DISCRIMINATOR, REGISTRY_MEMBER_LEN,
         REGISTRY_NODES_OFFSET,
     };
     use solana_account_info::AccountInfo;
@@ -338,7 +347,11 @@ mod account_path {
     /// Registry bytes in the program's layout: discriminator, `grace_active_until` and
     /// `active_from` (i64), `version` (u32), `node_count` and `provider_count` (u8),
     /// `redundancy_buffer` and `bump`, then the node table and the provider table.
-    fn registry_data(registry: &Registry) -> Vec<u8> {
+    ///
+    /// A provider record's account is its PDA under the vectors' program, and
+    /// `solana::verify_provenance` derives under `PROGRAM_ID`, so each is moved to the PDA of the
+    /// same ID there. No account address is signed, so the signatures stand.
+    fn registry_data(vectors: &Vectors, registry: &Registry) -> Vec<u8> {
         let records = registry.nodes.len() + registry.providers.len();
         let mut data = vec![0u8; registry_account_len(records)];
         data[..DISCRIMINATOR_LEN].copy_from_slice(&REGISTRY_DISCRIMINATOR);
@@ -348,7 +361,12 @@ mod account_path {
         data[30] = registry.buffer;
         for (index, entry) in registry.nodes.iter().chain(&registry.providers).enumerate() {
             let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_MEMBER_LEN;
-            data[offset..offset + 32].copy_from_slice(&entry.account);
+            let account = vectors
+                .providers
+                .iter()
+                .find(|(_, account)| **account == entry.account)
+                .map_or(entry.account, |(&id, _)| provider_account(id).to_bytes());
+            data[offset..offset + 32].copy_from_slice(&account);
             data[offset + 32..offset + 64].copy_from_slice(&entry.x);
             data[offset + 64..offset + 96].copy_from_slice(&entry.y);
         }
@@ -361,7 +379,7 @@ mod account_path {
         for case in &vectors.cases {
             let registry = &vectors.registries[&case.registry];
             let attestation = attestation(&vectors, registry, case);
-            let mut data = registry_data(registry);
+            let mut data = registry_data(&vectors, registry);
             let key = Pubkey::new_unique();
             let mut lamports = 1u64;
             let info = AccountInfo::new(

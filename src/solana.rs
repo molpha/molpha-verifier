@@ -65,8 +65,8 @@ pub const REGISTRY_DISCRIMINATOR: [u8; 8] = [47, 174, 110, 246, 184, 182, 252, 2
 /// Anchor account discriminator length.
 pub const DISCRIMINATOR_LEN: usize = 8;
 
-/// Bytes before the member table: the discriminator and the 24-byte header.
-pub const REGISTRY_HEADER_LEN: usize = 32;
+/// Bytes before the member table: the discriminator and the 64-byte header.
+pub const REGISTRY_HEADER_LEN: usize = 72;
 
 /// Byte length of one registry member record (a [`NodeEntry`]): account pubkey, then
 /// secp256k1 `x` and `y`.
@@ -80,9 +80,8 @@ pub const fn registry_account_len(capacity: usize) -> usize {
 
 // Registry is zero_copy / repr(C). After the 8-byte discriminator:
 // grace_active_until(i64), active_from(i64), version(u32), node_count(u8), provider_count(u8),
-// redundancy_buffer(u8), bump(u8), then nodes[node_count], providers[provider_count] and any
-// spare capacity. A snapshot without providers has the bytes of the earlier layout, whose
-// node_count was a u16 at the same offset.
+// redundancy_buffer(u8), bump(u8), root([u8; 32]), min_signatures(u8), 7 bytes of padding, then
+// nodes[node_count], providers[provider_count] and any spare capacity.
 const REGISTRY_GRACE_ACTIVE_UNTIL_OFFSET: usize = DISCRIMINATOR_LEN;
 const REGISTRY_ACTIVE_FROM_OFFSET: usize = REGISTRY_GRACE_ACTIVE_UNTIL_OFFSET + 8;
 const REGISTRY_VERSION_OFFSET: usize = REGISTRY_ACTIVE_FROM_OFFSET + 8;
@@ -91,8 +90,11 @@ const REGISTRY_PROVIDER_COUNT_OFFSET: usize = REGISTRY_NODE_COUNT_OFFSET + 1;
 const REGISTRY_REDUNDANCY_BUFFER_OFFSET: usize = REGISTRY_PROVIDER_COUNT_OFFSET + 1;
 const REGISTRY_BUMP_OFFSET: usize = REGISTRY_REDUNDANCY_BUFFER_OFFSET + 1;
 
+const REGISTRY_ROOT_OFFSET: usize = REGISTRY_BUMP_OFFSET + 1;
+const REGISTRY_MIN_SIGNATURES_OFFSET: usize = REGISTRY_ROOT_OFFSET + 32;
+
 /// Offset of the first node record. The provider table follows the `node_count` node records.
-pub const REGISTRY_NODES_OFFSET: usize = REGISTRY_BUMP_OFFSET + 1;
+pub const REGISTRY_NODES_OFFSET: usize = REGISTRY_MIN_SIGNATURES_OFFSET + 8;
 
 const _: () = assert!(REGISTRY_NODES_OFFSET == REGISTRY_HEADER_LEN);
 
@@ -243,6 +245,20 @@ impl<'a> RegistryAccount<'a> {
 
     pub fn bump(&self) -> u8 {
         self.data[REGISTRY_BUMP_OFFSET]
+    }
+
+    /// This version's root in the chain the mirrors follow ([`crate::registry_sync`]), or `None`
+    /// for a version published before the chain started.
+    pub fn root(&self) -> Option<[u8; 32]> {
+        let root: [u8; 32] = self.data[REGISTRY_ROOT_OFFSET..REGISTRY_ROOT_OFFSET + 32]
+            .try_into()
+            .expect("length checked in load");
+        (root != [0; 32]).then_some(root)
+    }
+
+    /// The `min_signatures` this version's root commits to; `0` when it has no root.
+    pub fn min_signatures(&self) -> u8 {
+        self.data[REGISTRY_MIN_SIGNATURES_OFFSET]
     }
 
     /// Unix seconds this version stops being active at, set when the next version is published;
@@ -543,15 +559,35 @@ mod tests {
     #[test]
     fn layout_constants_match_the_program_registry() {
         // 8 discriminator + grace(8) + active_from(8) + version(4) + node_count(1)
-        // + provider_count(1) + buffer(1) + bump(1), then 96-byte records.
+        // + provider_count(1) + buffer(1) + bump(1) + root(32) + min_signatures(1) + padding(7),
+        // then 96-byte records.
         assert_eq!(REGISTRY_NODE_COUNT_OFFSET, 28);
         assert_eq!(REGISTRY_PROVIDER_COUNT_OFFSET, 29);
-        assert_eq!(REGISTRY_NODES_OFFSET, 32);
+        assert_eq!(REGISTRY_ROOT_OFFSET, 32);
+        assert_eq!(REGISTRY_MIN_SIGNATURES_OFFSET, 64);
+        assert_eq!(REGISTRY_NODES_OFFSET, 72);
         assert_eq!(REGISTRY_MEMBER_LEN, 96);
-        assert_eq!(registry_account_len(0), 32);
-        assert_eq!(registry_account_len(1), 128);
-        assert_eq!(registry_account_len(106), 10_208);
-        assert_eq!(registry_account_len(MAX_REGISTRY_NODES), 24_608);
+        assert_eq!(registry_account_len(0), 72);
+        assert_eq!(registry_account_len(1), 168);
+        assert_eq!(registry_account_len(105), 10_152);
+        assert_eq!(registry_account_len(MAX_REGISTRY_NODES), 24_648);
+    }
+
+    #[test]
+    fn root_and_min_signatures_are_read_from_the_header() {
+        let mut accounts = Accounts::new();
+        {
+            let info = accounts.registry();
+            let registry = RegistryAccount::load(&info).unwrap();
+            assert_eq!((registry.root(), registry.min_signatures()), (None, 0));
+        }
+        accounts.registry_data[32..64].copy_from_slice(&[0xab; 32]);
+        accounts.registry_data[64] = 5;
+        let info = accounts.registry();
+        let registry = RegistryAccount::load(&info).unwrap();
+        assert_eq!(registry.root(), Some([0xab; 32]));
+        assert_eq!(registry.min_signatures(), 5);
+        assert_eq!(registry.nodes()[0].xy(), PUBKEYS[0]);
     }
 
     #[test]

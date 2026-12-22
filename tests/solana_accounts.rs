@@ -42,7 +42,7 @@ fn registry_pda(version: u32) -> (Pubkey, u8) {
 
 /// Registry bytes in the program's zero-copy layout: after the discriminator, `grace_active_until`
 /// and `active_from` (i64), `version` (u32), `node_count` (u16), `redundancy_buffer` (u8),
-/// `bump` (u8), then the member table.
+/// `bump` (u8), `root` (32 bytes) and `min_signatures` (u8, padded to 8), then the member table.
 fn registry_account_data(version: u32) -> Vec<u8> {
     let mut data = vec![0u8; registry_account_len(CAPACITY)];
     data[..DISCRIMINATOR_LEN].copy_from_slice(&REGISTRY_DISCRIMINATOR);

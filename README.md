@@ -183,7 +183,7 @@ The account is checked before any field is trusted:
 | --- | --- |
 | Owner is Molpha `PROGRAM_ID` | ✓ |
 | Anchor discriminator | `sha256("account:Registry")[..8]` |
-| Shape | `REGISTRY_HEADER_LEN` (32) bytes, then a whole number of 96-byte member records, at most `MAX_REGISTRY_NODES`; `node_count` (u8 at 28) at most 64, `provider_count` (u8 at 29) at most 192, and both tables within that capacity |
+| Shape | `REGISTRY_HEADER_LEN` (72) bytes, then a whole number of 96-byte member records, at most `MAX_REGISTRY_NODES`; `node_count` (u8 at 28) at most 64, `provider_count` (u8 at 29) at most 192, and both tables within that capacity |
 | Body decode | fixed offsets (`zero_copy`): header fields, then the member table |
 | Not retired (`verify_attestation` only) | the version's grace window had not ended by the round's timestamp in seconds: `grace_active_until` is `0` or `> ts` (`RegistryAccount::retired_by`) |
 

@@ -110,18 +110,33 @@ Rule 9 uses the key in `m`, so the batch that carries a new Molpha key must be s
 **old** one. The signer service has to keep the old key until every mirror has passed that version.
 Losing the key still means redeploying the mirrors.
 
-## 5. Solana head account
+## 5. Solana accounts
 
-`RegistryHead`, a PDA with seed `"molpha_registry_head"`:
+The current version and its root are in `RegistryState`, a PDA with seed `"molpha_registry"`:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Anchor discriminator |
-| 8 | 4 | `head_version`, u32 **little-endian** |
-| 12 | 32 | `head_root` |
+| 8 | 4 | `current_version`, u32 **little-endian** |
+| 12 | 32 | `root` |
 
 `REGISTRY_SOURCE` reads offset 12, length 32, at `finalized`, and outputs it unchanged as
-`bytes32`. The nodes do not check the version: rules 3 and 4 above bind it.
+`bytes32`. The nodes do not check the version: rules 3 and 4 above bind it. `root` is all zero until
+the chain starts.
+
+Each version's own values stay in its snapshot, `Registry`, a PDA with seeds
+`"molpha_registry" ‖ u32 version` (little-endian). Snapshots are never closed, so a relayer can
+rebuild the preimage of any version from its snapshot and the previous one:
+
+| Offset | Size | Field |
+|---|---|---|
+| 16 | 8 | `active_from`, i64 little-endian: `publishedAt` |
+| 24 | 4 | `version`, u32 little-endian |
+| 28 | 1 | node slots in the table |
+| 29 | 1 | provider slots in the table |
+| 32 | 32 | `root`, all zero for a version published before the chain started |
+| 64 | 1 | `minSignatures` |
+| 72 | 96 each | node records, then provider records: account, `x`, `y` |
 
 ## 6. How long a version is valid
 
@@ -140,14 +155,14 @@ Both ends are included. There is no upper end while `v+1` is unknown. Verifiers 
 The constructor takes: version `k`, `root(k-1)` (the anchor value if `k` is the anchor),
 `publishedAt(k)`, `minSignatures(k)`, both key tables, the `REGISTRY_SOURCE` id and `maxAge`. The
 mirror computes `root(k)` itself, so it cannot be deployed with tables that disagree with its root.
-Compare that root with the one Solana stores for `k`.
+Compare that root with the one in Solana's snapshot of `k`.
 
 ## 8. Rules for the other components
 
 These follow from the encoding but do not change it.
 
-- **Solana.** Every change to a slot or to `min_signers` publishes a version, its root and
-  `RegistryHead` together. A redundancy-buffer change publishes nothing: it would be an empty
+- **Solana.** Every change to a slot or to `min_signers` publishes a version and its root
+  together. A redundancy-buffer change publishes nothing: it would be an empty
   version, which section 3 forbids.
 - **Solana, admission delay.** Configurable, starting at 0. Raising it applies at once; lowering it
   waits out the current delay. A pending addition is in no version until it is activated.

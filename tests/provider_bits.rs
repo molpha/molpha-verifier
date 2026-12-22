@@ -346,7 +346,8 @@ mod account_path {
 
     /// Registry bytes in the program's layout: discriminator, `grace_active_until` and
     /// `active_from` (i64), `version` (u32), `node_count` and `provider_count` (u8),
-    /// `redundancy_buffer` and `bump`, then the node table and the provider table.
+    /// `redundancy_buffer`, `bump`, `root` and `min_signatures`, then the node table and the
+    /// provider table.
     ///
     /// A provider record's account is its PDA under the vectors' program, and
     /// `solana::verify_provenance` derives under `PROGRAM_ID`, so each is moved to the PDA of the

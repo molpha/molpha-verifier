@@ -74,7 +74,7 @@ pub fn verify(
 /// [`verify`], then require that the signature carries the provider named by `provider_account`.
 ///
 /// `provider_account` is the registry record `account` of the required provider: on Solana the
-/// provider PDA `["molpha_provider", u32le id]` (see `solana::provider_account`, or
+/// member PDA `["molpha_member", u32le id]` (see `solana::provider_account`, or
 /// `solana::verify_provenance` which derives it from the id). The provider requirement is met when
 /// a set provider bit (`>= NODE_SLOTS`) resolves, in the snapshot the attestation names, to a live
 /// record with exactly that account. Otherwise the result is [`AttestationError::ProviderAbsent`].

@@ -319,7 +319,7 @@ fn provider_accounts_are_the_program_pdas() {
     use solana_pubkey::Pubkey;
 
     let pda = |program: &Pubkey, id: u32| {
-        Pubkey::find_program_address(&[b"molpha_provider", &id.to_le_bytes()], program).0
+        Pubkey::find_program_address(&[b"molpha_member", &id.to_le_bytes()], program).0
     };
 
     let vectors = parse();

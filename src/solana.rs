@@ -56,8 +56,9 @@ use crate::{
 /// Registry PDA seeds: `[REGISTRY_SEED_PREFIX, version.to_le_bytes(), [bump]]`.
 pub const REGISTRY_SEED_PREFIX: &[u8] = b"molpha_registry";
 
-/// Provider PDA seeds: `[PROVIDER_SEED_PREFIX, id.to_le_bytes(), [bump]]`.
-pub const PROVIDER_SEED_PREFIX: &[u8] = b"molpha_provider";
+/// Member PDA seeds: `[MEMBER_SEED_PREFIX, id.to_le_bytes(), [bump]]`. Nodes, providers and the Molpha
+/// signer are all members, and share one sequence of ids.
+pub const MEMBER_SEED_PREFIX: &[u8] = b"molpha_member";
 
 /// Anchor discriminator for `Registry` (`sha256("account:Registry")[..8]`).
 pub const REGISTRY_DISCRIMINATOR: [u8; 8] = [47, 174, 110, 246, 184, 182, 252, 218];
@@ -101,12 +102,15 @@ const _: () = assert!(REGISTRY_NODES_OFFSET == REGISTRY_HEADER_LEN);
 pub const PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("dzemhcTeUnUEhDcyUssWP8GfcMCYwKezVg4U1hvdEJe");
 
-/// The `Provider` PDA of the provider with stable ID `id`: `["molpha_provider", u32le id]` under
+/// The `Member` PDA of the provider with stable ID `id`: `["molpha_member", u32le id]` under
 /// [`PROGRAM_ID`]. It is the `account` of that provider's registry record (provider slot `slot`,
 /// bit `64 + slot`), and so what a provenance requirement binds to.
+///
+/// Nodes take ids from the same sequence. A node's id never satisfies [`verify_provenance`], which
+/// looks at provider bits only.
 pub fn provider_account(id: u32) -> Pubkey {
     Pubkey::find_program_address(
-        &[PROVIDER_SEED_PREFIX, id.to_le_bytes().as_ref()],
+        &[MEMBER_SEED_PREFIX, id.to_le_bytes().as_ref()],
         &PROGRAM_ID,
     )
     .0
@@ -248,7 +252,7 @@ impl<'a> RegistryAccount<'a> {
     }
 
     /// This version's root in the chain the mirrors follow ([`crate::registry_sync`]), or `None`
-    /// for a version published before the chain started.
+    /// in the genesis version 0, before any member.
     pub fn root(&self) -> Option<[u8; 32]> {
         let root: [u8; 32] = self.data[REGISTRY_ROOT_OFFSET..REGISTRY_ROOT_OFFSET + 32]
             .try_into()

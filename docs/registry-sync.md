@@ -121,8 +121,10 @@ The current version and its root are in `RegistryState`, a PDA with seed `"molph
 | 12 | 32 | `root` |
 
 `REGISTRY_SOURCE` reads offset 12, length 32, at `finalized`, and outputs it unchanged as
-`bytes32`. The nodes do not check the version: rules 3 and 4 above bind it. `root` is all zero until
-the chain starts.
+`bytes32`. The nodes do not check the version: rules 3 and 4 above bind it.
+
+The Molpha signer is the first member registered, and the version that adds it is the anchor. Only
+the empty genesis version 0 comes before it, so `root` is all zero until then.
 
 Each version's own values stay in its snapshot, `Registry`, a PDA with seeds
 `"molpha_registry" ‖ u32 version` (little-endian). Snapshots are never closed, so a relayer can
@@ -134,7 +136,7 @@ rebuild the preimage of any version from its snapshot and the previous one:
 | 24 | 4 | `version`, u32 little-endian |
 | 28 | 1 | node slots in the table |
 | 29 | 1 | provider slots in the table |
-| 32 | 32 | `root`, all zero for a version published before the chain started |
+| 32 | 32 | `root`, all zero in the genesis version 0 |
 | 64 | 1 | `minSignatures` |
 | 72 | 96 each | node records, then provider records: account, `x`, `y` |
 

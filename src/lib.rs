@@ -42,6 +42,7 @@ pub mod onchain;
 pub mod partial;
 pub mod payload;
 pub mod pop;
+pub mod registry_sync;
 pub mod scalar;
 pub mod selection;
 #[cfg(feature = "solana")]

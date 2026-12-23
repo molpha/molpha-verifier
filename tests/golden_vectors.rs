@@ -5,8 +5,16 @@
 
 use molpha_verifier::bitmap::derive_group_bitmap;
 use molpha_verifier::selection::{derive_selection_bitmap, SELECTION_WINDOW_MS};
-use molpha_verifier::{NodeEntry, RegistryView};
+use molpha_verifier::{Bitmap, NodeEntry, RegistryView, NODE_SLOTS};
 use sha2::{Digest, Sha256};
+
+/// The vectors hold selections as 32-byte bitmaps, from when a bitmap also had provider bits. They
+/// are kept so, which shows that the draw itself has not changed.
+fn wide(bits: u64) -> [u8; 32] {
+    let mut out = [0; 32];
+    out[24..].copy_from_slice(&bits.to_be_bytes());
+    out
+}
 
 fn sweep_seed(i: u32) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -25,7 +33,7 @@ fn derive_group_bitmap_sweep_digest_is_stable() {
             for group_size in 0u32..=node_count {
                 let got = derive_group_bitmap(&seed, node_count, group_size)
                     .expect("valid parameters must derive");
-                hasher.update(got.to_bytes());
+                hasher.update(wide(got.bits()));
                 count += 1;
             }
         }
@@ -39,11 +47,7 @@ fn derive_group_bitmap_sweep_digest_is_stable() {
     );
 }
 
-/// Node counts above 64 draw over the 64 node slots: records from index 64 up are provider
-/// records, which selection never sees (bits `[0, 64)` are nodes, `[64, 256)` providers). Entries
-/// of this sweep with `node_count <= 64` are the plain sampler output, as before the split, and
-/// the digest below moved only because the larger counts now cap at 64. A consensus change of
-/// the provider-signer split: every implementation (node, gateway, SDK) changes with it.
+/// Node counts above 64 draw over the 64 node slots.
 #[test]
 fn derive_selection_bitmap_sweep_digest_is_stable() {
     let mut hasher = Sha256::new();
@@ -55,16 +59,14 @@ fn derive_selection_bitmap_sweep_digest_is_stable() {
         let timestamp = window
             .wrapping_mul(SELECTION_WINDOW_MS)
             .wrapping_add(u64::from(i * 37) % SELECTION_WINDOW_MS);
-        for node_count in [1u32, 2, 3, 7, 12, 31, 32, 33, 64, 100, 128, 200, 255, 256] {
+        for node_count in [1u8, 2, 3, 7, 12, 31, 32, 33, 64, 100, 128, 200, 254, 255] {
             for signatures_required in [0u8, 1, 5, 17, 64, 200, 255] {
                 for redundancy_buffer in [0u8, 2, 9, 128, 255] {
                     let registry = RegistryView {
                         version: registry_version,
-                        node_count: node_count as u16,
-                        provider_count: 0,
+                        node_count,
                         redundancy_buffer,
                         nodes: &[],
-                        providers: &[],
                     };
                     let got = derive_selection_bitmap(
                         &source_id,
@@ -73,7 +75,7 @@ fn derive_selection_bitmap_sweep_digest_is_stable() {
                         &registry,
                     )
                     .expect("valid parameters must derive");
-                    hasher.update(got.to_bytes());
+                    hasher.update(wide(got.bits()));
                 }
             }
         }
@@ -92,82 +94,59 @@ fn derive_selection_bitmap_sweep_digest_is_stable() {
 
 const HOLE_VECTORS: &str = include_str!("fixtures/selection_holes.vectors");
 
-/// `(live hex, source, live, version, timestamp, required, buffer)`.
-type HoleCase = (String, [u8; 32], [u8; 32], u32, u64, u8, u8);
-
-/// One line per case: `live source version timestamp_ms required buffer selection`, whitespace
-/// separated. `live` and `selection` are 32-byte big-endian bitmaps (bit `i` = record `i`), `source`
-/// is 32 bytes, all hex. The node, gateway and SDK read the same file.
-///
-/// Bits `[0, 64)` of `live` are node slots and bits `[64, 256)` are provider records: the table is
-/// built with a live record for every set bit, and `selection` draws over the live node slots only,
-/// so it never has a bit `>= 64` and a case with provider records selects exactly what the same
-/// case without them selects. Lines of 64 slots or fewer predate the split and are unchanged.
-fn hole_cases() -> Vec<HoleCase> {
-    let mut cases = Vec::new();
-    for i in 0..48u32 {
-        let digest = sweep_seed(1_000 + i);
-        let slots = [5u32, 9, 12, 33, 64, 100, 130, 256][(i % 8) as usize];
-        let mut live = molpha_verifier::Bitmap::EMPTY;
-        for slot in 0..slots {
-            // About one slot in four is a hole; the last slot is always live.
-            let hole = slot + 1 < slots && sweep_seed(i * 1_000 + slot)[0].is_multiple_of(4);
-            if !hole {
-                live.set_bit(slot as usize);
-            }
-        }
-        let source = sweep_seed(2_000 + i);
-        let version = i * 3 + 1;
-        let timestamp = (1_705_257_421u64 + u64::from(i) * 4_243) * SELECTION_WINDOW_MS
-            + u64::from(digest[1]) * 3;
-        let required = [1u8, 3, 5, 18][(i % 4) as usize];
-        let buffer = [0u8, 2, 8][(i % 3) as usize];
-        cases.push((
-            hex(&live.to_bytes()),
-            source,
-            live.to_bytes(),
-            version,
-            timestamp,
-            required,
-            buffer,
-        ));
-    }
-    cases
+struct HoleCase {
+    live: [u8; 32],
+    source: [u8; 32],
+    version: u32,
+    timestamp: u64,
+    required: u8,
+    buffer: u8,
 }
 
-fn view_for<'a>(
-    live: &[u8; 32],
-    version: u32,
-    buffer: u8,
-    table: &'a mut Vec<NodeEntry>,
-) -> RegistryView<'a> {
-    // Bit `i` of `live` is record `i` of the vectors: node slots below 64, provider records from
-    // 64 (which selection never draws). The view stores them as two tables, nodes then providers.
-    let live = molpha_verifier::Bitmap::load(live);
-    let record = |slot: usize| NodeEntry {
-        account: if live.bit_set(slot) {
-            [(slot % 255) as u8 + 1; 32]
-        } else {
-            [0; 32]
-        },
-        ..NodeEntry::default()
-    };
-    let last = |range: core::ops::Range<usize>| range.rev().find(|slot| live.bit_set(*slot));
-    let node_count = last(0..64).map_or(0, |slot| slot + 1);
-    let provider_count = last(64..256).map_or(0, |slot| slot - 64 + 1);
-    *table = (0..node_count)
-        .chain(64..64 + provider_count)
-        .map(record)
-        .collect();
-    let (nodes, providers) = table.split_at(node_count);
-    RegistryView {
-        version,
-        node_count: node_count as u16,
-        provider_count: provider_count as u16,
-        redundancy_buffer: buffer,
-        nodes,
-        providers,
-    }
+/// One line per case: `live source version timestamp_ms required buffer selection`, whitespace
+/// separated. `live` and `selection` are 32-byte big-endian bitmaps (bit `i` = node slot `i`),
+/// `source` is 32 bytes, all hex. The node, gateway and SDK read the same file.
+///
+/// Some `live` bitmaps have bits from 64 up. No node has such a slot: readers ignore them, and
+/// `selection` never has one.
+fn hole_cases() -> Vec<HoleCase> {
+    (0..48u32)
+        .map(|i| {
+            let slots = [5usize, 9, 12, 33, 64, 100, 130, 256][(i % 8) as usize];
+            let mut live = [0u8; 32];
+            for slot in 0..slots {
+                // About one slot in four is a hole; the last slot is always live.
+                let hole =
+                    slot + 1 < slots && sweep_seed(i * 1_000 + slot as u32)[0].is_multiple_of(4);
+                if !hole {
+                    live[31 - slot / 8] |= 1 << (slot % 8);
+                }
+            }
+            HoleCase {
+                live,
+                source: sweep_seed(2_000 + i),
+                version: i * 3 + 1,
+                timestamp: (1_705_257_421u64 + u64::from(i) * 4_243) * SELECTION_WINDOW_MS
+                    + u64::from(sweep_seed(1_000 + i)[1]) * 3,
+                required: [1u8, 3, 5, 18][(i % 4) as usize],
+                buffer: [0u8, 2, 8][(i % 3) as usize],
+            }
+        })
+        .collect()
+}
+
+fn node_table(live: &[u8; 32]) -> Vec<NodeEntry> {
+    let live = Bitmap::new(u64::from_be_bytes(live[24..].try_into().unwrap()));
+    let count = (0..NODE_SLOTS)
+        .rev()
+        .find(|slot| live.bit_set(*slot))
+        .map_or(0, |slot| slot + 1);
+    (0..count)
+        .map(|slot| match live.bit_set(slot) {
+            true => NodeEntry::new(slot as u32, [slot as u8 + 1; 32], [1; 32]),
+            false => NodeEntry::default(),
+        })
+        .collect()
 }
 
 /// The selection committee over a registry with holes: the dense draw over the live members,
@@ -176,15 +155,25 @@ fn view_for<'a>(
 #[test]
 fn selection_over_holes_matches_the_shared_vectors() {
     let mut lines = Vec::new();
-    for (live_hex, source, live, version, timestamp, required, buffer) in hole_cases() {
-        let mut table = Vec::new();
-        let registry = view_for(&live, version, buffer, &mut table);
-        let got = derive_selection_bitmap(&source, timestamp, required, &registry)
+    for case in hole_cases() {
+        let nodes = node_table(&case.live);
+        let registry = RegistryView {
+            version: case.version,
+            node_count: nodes.len() as u8,
+            redundancy_buffer: case.buffer,
+            nodes: &nodes,
+        };
+        let got = derive_selection_bitmap(&case.source, case.timestamp, case.required, &registry)
             .expect("valid parameters must derive");
         lines.push(format!(
-            "{live_hex} {} {version} {timestamp} {required} {buffer} {}",
-            hex(&source),
-            hex(&got.to_bytes())
+            "{} {} {} {} {} {} {}",
+            hex(&case.live),
+            hex(&case.source),
+            case.version,
+            case.timestamp,
+            case.required,
+            case.buffer,
+            hex(&wide(got.bits()))
         ));
     }
     let generated = lines.join("\n") + "\n";

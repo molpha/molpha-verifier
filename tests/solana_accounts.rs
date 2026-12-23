@@ -3,12 +3,12 @@
 #![cfg(all(feature = "solana", feature = "fixtures"))]
 
 use molpha_verifier::fixtures::{
-    COMMITMENT, PUBKEYS, REDUNDANCY_BUFFER, REGISTERED_NODE_COUNT, REGISTRY_VERSION, S,
-    SIGNATURES_REQUIRED, SIGNERS_BITMAP, SOURCE_ID, TIMESTAMP, VALUE,
+    COMMITMENT, NODE_BITMAP, PUBKEYS, REDUNDANCY_BUFFER, REGISTERED_NODE_COUNT, REGISTRY_VERSION,
+    S, SIGNATURES_REQUIRED, SOURCE_ID, TIMESTAMP, VALUE,
 };
 use molpha_verifier::solana::{
     registry_account_len, verify_attestation, AccountError, RegistryAccount, DISCRIMINATOR_LEN,
-    PROGRAM_ID, REGISTRY_DISCRIMINATOR, REGISTRY_MEMBER_LEN, REGISTRY_NODES_OFFSET,
+    PROGRAM_ID, REGISTRY_DISCRIMINATOR, REGISTRY_NODES_OFFSET, REGISTRY_NODE_LEN,
     REGISTRY_SEED_PREFIX,
 };
 use molpha_verifier::{Attestation, AttestationPayload, SchnorrSignature};
@@ -21,15 +21,8 @@ use solana_pubkey::Pubkey;
 const CAPACITY: usize = REGISTERED_NODE_COUNT as usize;
 
 fn handler(registry: &AccountInfo<'_>, attestation: &Attestation) -> Result<(), ProgramError> {
-    verify_attestation(attestation, registry, None)?;
+    verify_attestation(attestation, registry, None, None)?;
     Ok(())
-}
-
-fn node_account(index: usize) -> [u8; 32] {
-    let mut account = [0u8; 32];
-    account[0] = 0xa0;
-    account[31] = index as u8;
-    account
 }
 
 fn registry_pda(version: u32) -> (Pubkey, u8) {
@@ -41,20 +34,20 @@ fn registry_pda(version: u32) -> (Pubkey, u8) {
 }
 
 /// Registry bytes in the program's zero-copy layout: after the discriminator, `grace_active_until`
-/// and `active_from` (i64), `version` (u32), `node_count` (u16), `redundancy_buffer` (u8),
-/// `bump` (u8), then the member table.
+/// and `active_from` (i64), `version` (u32), `node_count`, `redundancy_buffer`, `bump`,
+/// `min_signatures` (u8 each) and `root` (32 bytes), then the node table.
 fn registry_account_data(version: u32) -> Vec<u8> {
     let mut data = vec![0u8; registry_account_len(CAPACITY)];
     data[..DISCRIMINATOR_LEN].copy_from_slice(&REGISTRY_DISCRIMINATOR);
     data[24..28].copy_from_slice(&version.to_le_bytes());
-    data[28..30].copy_from_slice(&(REGISTERED_NODE_COUNT as u16).to_le_bytes());
-    data[30] = REDUNDANCY_BUFFER;
-    data[31] = registry_pda(version).1;
+    data[28] = REGISTERED_NODE_COUNT as u8;
+    data[29] = REDUNDANCY_BUFFER;
+    data[30] = registry_pda(version).1;
     for (index, (x, y)) in PUBKEYS.iter().enumerate() {
-        let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_MEMBER_LEN;
-        data[offset..offset + 32].copy_from_slice(&node_account(index));
-        data[offset + 32..offset + 64].copy_from_slice(x);
-        data[offset + 64..offset + 96].copy_from_slice(y);
+        let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_NODE_LEN;
+        data[offset..offset + 4].copy_from_slice(&(index as u32 + 1).to_le_bytes());
+        data[offset + 4..offset + 36].copy_from_slice(x);
+        data[offset + 36..offset + 68].copy_from_slice(y);
     }
     data
 }
@@ -71,7 +64,8 @@ fn attestation() -> Attestation {
         signature: SchnorrSignature {
             agg_sig_s: S,
             commitment: COMMITMENT,
-            signers_bitmap: SIGNERS_BITMAP,
+            node_bitmap: NODE_BITMAP,
+            provider_key_id: 0,
         },
     }
 }
@@ -135,17 +129,12 @@ fn registry_view_can_be_held_and_reused_across_calls() {
     let view = registry.view();
 
     assert_eq!(view.version, REGISTRY_VERSION);
-    assert_eq!(view.node_count, REGISTERED_NODE_COUNT as u16);
+    assert_eq!(view.node_count, REGISTERED_NODE_COUNT as u8);
     assert_eq!(view.redundancy_buffer, REDUNDANCY_BUFFER);
     assert_eq!(view.nodes.len(), CAPACITY);
 
-    let bit = SIGNERS_BITMAP
-        .iter()
-        .rev()
-        .enumerate()
-        .find_map(|(byte, v)| (*v != 0).then(|| byte * 8 + v.trailing_zeros() as usize))
-        .expect("fixture has signers");
-    let member = view.signer(bit).expect("signer is a member");
-    assert_eq!(member.account, node_account(bit));
-    assert_eq!(member.xy(), PUBKEYS[bit]);
+    let bit = NODE_BITMAP.trailing_zeros() as usize;
+    let node = view.signer(bit).expect("signer is a node");
+    assert_eq!(node.member_id(), bit as u32 + 1);
+    assert_eq!(node.xy(), PUBKEYS[bit]);
 }

@@ -1,43 +1,48 @@
-//! Solana account adapters — verify from the `Registry` account alone.
+//! Solana account adapters — verify from the `Registry` account and, for a provider round, the
+//! `ProviderKey` account.
 //!
-//! Opt-in (`solana` feature): validates the Molpha `Registry` account and calls
-//! [`crate::verify()`]. Reads the Anchor zero-copy layout (8-byte discriminator + body) without
-//! depending on `anchor-lang`. Each registry member record carries the node's secp256k1 key, so
-//! no `Node` accounts are passed or parsed.
+//! Opt-in (`solana` feature): validates the Molpha accounts and calls [`crate::verify()`]. Reads
+//! the Anchor layouts (8-byte discriminator + body) without depending on `anchor-lang`. Each
+//! registry record carries the node's secp256k1 key, so no per-node accounts are passed or parsed.
 //!
 //! # Checks
 //!
 //! Before trusting account data:
 //! 1. **Owner** — `account.owner == program_id`
-//! 2. **Discriminator** — matches [`REGISTRY_DISCRIMINATOR`]
-//! 3. **Shape** — a [`REGISTRY_HEADER_LEN`] header, then a whole number of
-//!    [`REGISTRY_MEMBER_LEN`]-byte member records, at most [`MAX_REGISTRY_NODES`] of them, and
-//!    `node_count` within that capacity
+//! 2. **Discriminator** — [`REGISTRY_DISCRIMINATOR`] or [`PROVIDER_KEY_DISCRIMINATOR`]
+//! 3. **Shape** — for a registry a [`REGISTRY_HEADER_LEN`] header, then a whole number of
+//!    [`REGISTRY_NODE_LEN`]-byte node records, at most [`NODE_SLOTS`] of them, and `node_count`
+//!    within that capacity; for a provider key exactly [`PROVIDER_KEY_ACCOUNT_LEN`] bytes
 //!
-//! [`verify_provenance`] is [`verify_attestation`] plus the requirement that a named provider
-//! signed: its registry record's `account` is the provider PDA ([`provider_account`]).
+//! No address is derived. The program creates a registry and a provider key only at their canonical
+//! PDA, so the owner, the type and the `version` or `key_id` inside identify the account.
+//!
+//! [`verify_attestation`] takes the provider key account if and only if the attestation names a
+//! provider key. [`verify_provenance`] also requires that the key belongs to a named provider.
 //!
 //! [`verify_attestation`] also checks that the version was **not retired** by the round's
 //! timestamp, in seconds ([`RegistryAccount::retired_by`]). A superseded version keeps verifying
 //! rounds for its grace window only, so once a node rotates its key, the old key stops verifying
-//! fresh rounds when that window ends. The dispute path ([`verify_aggregate_over_hash_accounts`])
-//! does not check it: evidence signed under any version stays verifiable.
+//! fresh rounds when that window ends. A provider key has no grace: it is valid in
+//! `active_from <= ts < revoked_at`. The dispute path ([`verify_aggregate_over_hash_accounts`])
+//! checks neither: evidence signed under any version, with any key, stays verifiable.
 //!
 //! Signer keys are validated as curve points when they are summed. Node status is not part of
 //! the snapshot; historical snapshots may still name deactivated nodes. A key rotation replaces
-//! a member's key in the next version only, so a snapshot keeps the key that signed under it.
-//!
-//! The member table is the tail of the account and its capacity is read from the account length,
-//! so a program that grows or shrinks the table needs no verifier release. Header fields are
-//! read at fixed offsets pinned to the program layout; discriminator and shape checks fail
-//! closed on rename or truncation.
+//! a node's key in the next version only, so a snapshot keeps the key that signed under it.
 //!
 //! # Usage
 //! ```ignore
 //! use molpha_verifier::solana::verify_attestation;
 //!
+//! // `provider_key_account`: `None` unless the attestation names a provider key.
 //! // `coalition_key`: optional affine sum of the signers' keys (cheaper verification).
-//! verify_attestation(&attestation, &registry_account, Some(&coalition_key))?;
+//! verify_attestation(
+//!     &attestation,
+//!     &registry_account,
+//!     provider_key_account.as_ref(),
+//!     Some(&coalition_key),
+//! )?;
 //! ```
 
 use core::cell::Ref;
@@ -48,63 +53,76 @@ use solana_pubkey::Pubkey;
 
 use crate::{
     onchain::verify_aggregate_over_hash_resolved,
-    state::{MAX_PROVIDER_SLOTS, MAX_REGISTRY_NODES, NODE_SLOTS},
-    verify::verify,
-    Attestation, AttestationError, CoalitionKey, NodeEntry, RegistryView, SchnorrSignature,
+    state::NODE_SLOTS,
+    verify::{check_provider, check_signature_format, verify_signers},
+    Attestation, AttestationError, CoalitionKey, NodeEntry, ProviderKey, RegistryView,
+    SchnorrSignature,
 };
 
 /// Registry PDA seeds: `[REGISTRY_SEED_PREFIX, version.to_le_bytes(), [bump]]`.
 pub const REGISTRY_SEED_PREFIX: &[u8] = b"molpha_registry";
 
-/// Provider PDA seeds: `[PROVIDER_SEED_PREFIX, id.to_le_bytes(), [bump]]`.
-pub const PROVIDER_SEED_PREFIX: &[u8] = b"molpha_provider";
+/// Member PDA seeds: `[MEMBER_SEED_PREFIX, member_id.to_le_bytes(), [bump]]`. Nodes, providers and
+/// the Molpha signer are all members, and share one sequence of ids.
+pub const MEMBER_SEED_PREFIX: &[u8] = b"molpha_member";
+
+/// Provider key PDA seeds: `[PROVIDER_KEY_SEED_PREFIX, key_id.to_le_bytes(), [bump]]`.
+pub const PROVIDER_KEY_SEED_PREFIX: &[u8] = b"molpha_provider_key";
 
 /// Anchor discriminator for `Registry` (`sha256("account:Registry")[..8]`).
 pub const REGISTRY_DISCRIMINATOR: [u8; 8] = [47, 174, 110, 246, 184, 182, 252, 218];
 
+/// Anchor discriminator for `ProviderKey` (`sha256("account:ProviderKey")[..8]`).
+pub const PROVIDER_KEY_DISCRIMINATOR: [u8; 8] = [36, 40, 148, 211, 6, 127, 190, 71];
+
 /// Anchor account discriminator length.
 pub const DISCRIMINATOR_LEN: usize = 8;
 
-/// Bytes before the member table: the discriminator and the 24-byte header.
-pub const REGISTRY_HEADER_LEN: usize = 32;
+/// Bytes before the node table: the discriminator and the 56-byte header.
+pub const REGISTRY_HEADER_LEN: usize = 64;
 
-/// Byte length of one registry member record (a [`NodeEntry`]): account pubkey, then
-/// secp256k1 `x` and `y`.
-pub const REGISTRY_MEMBER_LEN: usize = NodeEntry::LEN;
+/// Byte length of one node record (a [`NodeEntry`]): member id, then secp256k1 `x` and `y`.
+pub const REGISTRY_NODE_LEN: usize = NodeEntry::LEN;
 
-/// Serialized `Registry` account length, including the discriminator, for `capacity` records:
-/// the node table and the provider table together.
+/// Serialized `Registry` account length, including the discriminator, for `capacity` node slots.
 pub const fn registry_account_len(capacity: usize) -> usize {
-    REGISTRY_HEADER_LEN + capacity * REGISTRY_MEMBER_LEN
+    REGISTRY_HEADER_LEN + capacity * REGISTRY_NODE_LEN
 }
 
 // Registry is zero_copy / repr(C). After the 8-byte discriminator:
-// grace_active_until(i64), active_from(i64), version(u32), node_count(u8), provider_count(u8),
-// redundancy_buffer(u8), bump(u8), then nodes[node_count], providers[provider_count] and any
-// spare capacity. A snapshot without providers has the bytes of the earlier layout, whose
-// node_count was a u16 at the same offset.
+// grace_active_until(i64), active_from(i64), version(u32), node_count(u8), redundancy_buffer(u8),
+// bump(u8), min_signatures(u8), root([u8; 32]), then nodes[node_count] and any spare capacity.
 const REGISTRY_GRACE_ACTIVE_UNTIL_OFFSET: usize = DISCRIMINATOR_LEN;
 const REGISTRY_ACTIVE_FROM_OFFSET: usize = REGISTRY_GRACE_ACTIVE_UNTIL_OFFSET + 8;
 const REGISTRY_VERSION_OFFSET: usize = REGISTRY_ACTIVE_FROM_OFFSET + 8;
 const REGISTRY_NODE_COUNT_OFFSET: usize = REGISTRY_VERSION_OFFSET + 4;
-const REGISTRY_PROVIDER_COUNT_OFFSET: usize = REGISTRY_NODE_COUNT_OFFSET + 1;
-const REGISTRY_REDUNDANCY_BUFFER_OFFSET: usize = REGISTRY_PROVIDER_COUNT_OFFSET + 1;
+const REGISTRY_REDUNDANCY_BUFFER_OFFSET: usize = REGISTRY_NODE_COUNT_OFFSET + 1;
 const REGISTRY_BUMP_OFFSET: usize = REGISTRY_REDUNDANCY_BUFFER_OFFSET + 1;
+const REGISTRY_MIN_SIGNATURES_OFFSET: usize = REGISTRY_BUMP_OFFSET + 1;
+const REGISTRY_ROOT_OFFSET: usize = REGISTRY_MIN_SIGNATURES_OFFSET + 1;
 
-/// Offset of the first node record. The provider table follows the `node_count` node records.
-pub const REGISTRY_NODES_OFFSET: usize = REGISTRY_BUMP_OFFSET + 1;
+/// Offset of the first node record.
+pub const REGISTRY_NODES_OFFSET: usize = REGISTRY_ROOT_OFFSET + 32;
 
 const _: () = assert!(REGISTRY_NODES_OFFSET == REGISTRY_HEADER_LEN);
+
+/// Serialized `ProviderKey` account length, including the discriminator: `key_id` (u32),
+/// `member_id` (u32), `x`, `y`, `active_from` (u64), `revoked_at` (u64), then `added_seq` (u32),
+/// `revoked_seq` (u32) and `bump`, which verification does not read.
+pub const PROVIDER_KEY_ACCOUNT_LEN: usize = 105;
 
 pub const PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("dzemhcTeUnUEhDcyUssWP8GfcMCYwKezVg4U1hvdEJe");
 
-/// The `Provider` PDA of the provider with stable ID `id`: `["molpha_provider", u32le id]` under
-/// [`PROGRAM_ID`]. It is the `account` of that provider's registry record (provider slot `slot`,
-/// bit `64 + slot`), and so what a provenance requirement binds to.
-pub fn provider_account(id: u32) -> Pubkey {
+/// The `Member` PDA of the member with stable id `id`.
+pub fn member_address(id: u32) -> Pubkey {
+    Pubkey::find_program_address(&[MEMBER_SEED_PREFIX, &id.to_le_bytes()], &PROGRAM_ID).0
+}
+
+/// The `ProviderKey` PDA of the key an attestation names in `provider_key_id`.
+pub fn provider_key_address(key_id: u32) -> Pubkey {
     Pubkey::find_program_address(
-        &[PROVIDER_SEED_PREFIX, id.to_le_bytes().as_ref()],
+        &[PROVIDER_KEY_SEED_PREFIX, &key_id.to_le_bytes()],
         &PROGRAM_ID,
     )
     .0
@@ -140,6 +158,12 @@ pub enum AccountError {
         error("registry account is not the canonical PDA for its version")
     )]
     InvalidRegistryPda,
+    /// Provider key discriminator or length mismatch.
+    #[cfg_attr(
+        feature = "thiserror",
+        error("provider key account discriminator or length mismatch")
+    )]
+    InvalidProviderKeyAccount,
 }
 
 impl AccountError {
@@ -151,6 +175,7 @@ impl AccountError {
             Self::InvalidAccountOwner => 2,
             Self::InvalidRegistryAccount => 3,
             Self::InvalidRegistryPda => 4,
+            Self::InvalidProviderKeyAccount => 5,
         };
         ERROR_CODE_BASE + offset
     }
@@ -176,7 +201,41 @@ impl From<AccountError> for anchor_lang::error::Error {
     }
 }
 
-/// Validated, borrowed `Registry` account (holds the data borrow for the zero-copy member table).
+/// The data of an account the program owns.
+fn load_data<'a>(account: &'a AccountInfo<'_>) -> Result<Ref<'a, [u8]>, AccountError> {
+    if *account.owner != PROGRAM_ID {
+        return Err(AccountError::InvalidAccountOwner);
+    }
+    let data = account
+        .try_borrow_data()
+        .map_err(|_| AccountError::AccountBorrowFailed)?;
+    Ok(Ref::map(data, |bytes| &**bytes))
+}
+
+/// Read and validate a `ProviderKey` account (owner / discriminator / length).
+pub fn load_provider_key(account: &AccountInfo<'_>) -> Result<ProviderKey, AccountError> {
+    let data = load_data(account)?;
+    if data.len() != PROVIDER_KEY_ACCOUNT_LEN
+        || data[..DISCRIMINATOR_LEN] != PROVIDER_KEY_DISCRIMINATOR
+    {
+        return Err(AccountError::InvalidProviderKeyAccount);
+    }
+    fn field<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+        data[offset..offset + N]
+            .try_into()
+            .expect("length checked above")
+    }
+    Ok(ProviderKey {
+        key_id: u32::from_le_bytes(field(&data, 8)),
+        member_id: u32::from_le_bytes(field(&data, 12)),
+        x: field(&data, 16),
+        y: field(&data, 48),
+        active_from: u64::from_le_bytes(field(&data, 80)),
+        revoked_at: u64::from_le_bytes(field(&data, 88)),
+    })
+}
+
+/// Validated, borrowed `Registry` account (holds the data borrow for the zero-copy node table).
 pub struct RegistryAccount<'a> {
     key: Pubkey,
     data: Ref<'a, [u8]>,
@@ -185,26 +244,15 @@ pub struct RegistryAccount<'a> {
 impl<'a> RegistryAccount<'a> {
     /// Borrow and validate a `Registry` account (owner / discriminator / shape).
     pub fn load(account: &'a AccountInfo<'_>) -> Result<Self, AccountError> {
-        if *account.owner != PROGRAM_ID {
-            return Err(AccountError::InvalidAccountOwner);
-        }
-        let data = account
-            .try_borrow_data()
-            .map_err(|_| AccountError::AccountBorrowFailed)?;
-        let data = Ref::map(data, |bytes| &**bytes);
-
+        let data = load_data(account)?;
         if data.len() < REGISTRY_HEADER_LEN || data[..DISCRIMINATOR_LEN] != REGISTRY_DISCRIMINATOR {
             return Err(AccountError::InvalidRegistryAccount);
         }
         let table_len = data.len() - REGISTRY_NODES_OFFSET;
-        let capacity = table_len / REGISTRY_MEMBER_LEN;
-        let node_count = usize::from(data[REGISTRY_NODE_COUNT_OFFSET]);
-        let provider_count = usize::from(data[REGISTRY_PROVIDER_COUNT_OFFSET]);
-        if !table_len.is_multiple_of(REGISTRY_MEMBER_LEN)
-            || capacity > MAX_REGISTRY_NODES
-            || node_count > NODE_SLOTS
-            || provider_count > MAX_PROVIDER_SLOTS
-            || node_count + provider_count > capacity
+        let capacity = table_len / REGISTRY_NODE_LEN;
+        if !table_len.is_multiple_of(REGISTRY_NODE_LEN)
+            || capacity > NODE_SLOTS
+            || usize::from(data[REGISTRY_NODE_COUNT_OFFSET]) > capacity
         {
             return Err(AccountError::InvalidRegistryAccount);
         }
@@ -228,13 +276,8 @@ impl<'a> RegistryAccount<'a> {
     }
 
     /// Node slots, holes included (at most [`NODE_SLOTS`]).
-    pub fn node_count(&self) -> u16 {
-        u16::from(self.data[REGISTRY_NODE_COUNT_OFFSET])
-    }
-
-    /// Provider slots, holes included (at most [`MAX_PROVIDER_SLOTS`]).
-    pub fn provider_count(&self) -> u16 {
-        u16::from(self.data[REGISTRY_PROVIDER_COUNT_OFFSET])
+    pub fn node_count(&self) -> u8 {
+        self.data[REGISTRY_NODE_COUNT_OFFSET]
     }
 
     pub fn redundancy_buffer(&self) -> u8 {
@@ -243,6 +286,20 @@ impl<'a> RegistryAccount<'a> {
 
     pub fn bump(&self) -> u8 {
         self.data[REGISTRY_BUMP_OFFSET]
+    }
+
+    /// This version's root in the chain the mirrors follow ([`crate::registry_sync`]), or `None`
+    /// before the first node.
+    pub fn root(&self) -> Option<[u8; 32]> {
+        let root: [u8; 32] = self.data[REGISTRY_ROOT_OFFSET..REGISTRY_ROOT_OFFSET + 32]
+            .try_into()
+            .expect("length checked in load");
+        (root != [0; 32]).then_some(root)
+    }
+
+    /// The `min_signatures` this version's root commits to; `0` when it has no root.
+    pub fn min_signatures(&self) -> u8 {
+        self.data[REGISTRY_MIN_SIGNATURES_OFFSET]
     }
 
     /// Unix seconds this version stops being active at, set when the next version is published;
@@ -283,24 +340,15 @@ impl<'a> RegistryAccount<'a> {
 
     /// The node slots, `node_count()` records, viewed in place.
     pub fn nodes(&self) -> &[NodeEntry] {
-        let end = REGISTRY_NODES_OFFSET + usize::from(self.node_count()) * REGISTRY_MEMBER_LEN;
+        let end = REGISTRY_NODES_OFFSET + usize::from(self.node_count()) * REGISTRY_NODE_LEN;
         NodeEntry::slice_from_bytes(&self.data[REGISTRY_NODES_OFFSET..end])
             .expect("the node table fits the account, checked in load")
     }
 
-    /// The provider slots, `provider_count()` records after the node table, viewed in place:
-    /// provider slot `p` (bit `64 + p`) is `providers()[p]`.
-    pub fn providers(&self) -> &[NodeEntry] {
-        let start = REGISTRY_NODES_OFFSET + usize::from(self.node_count()) * REGISTRY_MEMBER_LEN;
-        let end = start + usize::from(self.provider_count()) * REGISTRY_MEMBER_LEN;
-        NodeEntry::slice_from_bytes(&self.data[start..end])
-            .expect("the provider table fits the account, checked in load")
-    }
-
-    /// Account address of the live node in node slot `index`; a hole is an invalid index.
-    pub fn node_key(&self, index: usize) -> Result<Pubkey, AccountError> {
+    /// Member id of the live node in node slot `index`; a hole is an invalid index.
+    pub fn member_id(&self, index: usize) -> Result<u32, AccountError> {
         match self.nodes().get(index) {
-            Some(node) if !node.is_vacant() => Ok(Pubkey::new_from_array(node.account)),
+            Some(node) if !node.is_vacant() => Ok(node.member_id()),
             _ => Err(AttestationError::InvalidNodeIndex.into()),
         }
     }
@@ -310,10 +358,8 @@ impl<'a> RegistryAccount<'a> {
         RegistryView {
             version: self.version(),
             node_count: self.node_count(),
-            provider_count: self.provider_count(),
             redundancy_buffer: self.redundancy_buffer(),
             nodes: self.nodes(),
-            providers: self.providers(),
         }
     }
 }
@@ -324,14 +370,14 @@ impl core::fmt::Debug for RegistryAccount<'_> {
             .field("key", &self.key)
             .field("version", &self.version())
             .field("node_count", &self.node_count())
-            .field("provider_count", &self.provider_count())
             .field("redundancy_buffer", &self.redundancy_buffer())
             .field("bump", &self.bump())
             .finish_non_exhaustive()
     }
 }
 
-/// Verify an attestation from its `Registry` account.
+/// Verify an attestation from its `Registry` account and, when it names a provider key, that key's
+/// `ProviderKey` account ([`provider_key_address`]).
 ///
 /// The version must not have been retired by the round's timestamp
 /// ([`RegistryAccount::retired_by`]), so a superseded version stops verifying new rounds when its
@@ -343,40 +389,49 @@ impl core::fmt::Debug for RegistryAccount<'_> {
 pub fn verify_attestation(
     attestation: &Attestation,
     registry_account: &AccountInfo<'_>,
+    provider_key_account: Option<&AccountInfo<'_>>,
     coalition_key: Option<&CoalitionKey>,
 ) -> Result<(), AccountError> {
-    let registry = load_live_registry(attestation, registry_account)?;
-    Ok(verify(attestation, &registry.view(), coalition_key)?)
+    verify_accounts(
+        attestation,
+        registry_account,
+        provider_key_account,
+        coalition_key,
+    )
+    .map(|_| ())
 }
 
-/// [`verify_attestation`], then require that provider `provider_id` signed.
-///
-/// The requirement is met when a set provider bit (`>= 64`) resolves, in the registry version the
-/// attestation names, to the record whose account is [`provider_account`]`(provider_id)`; otherwise
-/// the error is `Attestation(ProviderAbsent)`. A committee-only attestation, or one co-signed by
-/// another provider, therefore fails. The provider PDA is derived here, so the caller passes only
-/// the ID its source names.
+/// [`verify_attestation`], then require that provider `provider_id` signed: the key the attestation
+/// names must belong to that member. Otherwise the error is `Attestation(ProviderAbsent)`, for a
+/// committee-only attestation as for one co-signed by another provider.
 pub fn verify_provenance(
     attestation: &Attestation,
     registry_account: &AccountInfo<'_>,
+    provider_key_account: Option<&AccountInfo<'_>>,
     coalition_key: Option<&CoalitionKey>,
     provider_id: u32,
 ) -> Result<(), AccountError> {
-    let registry = load_live_registry(attestation, registry_account)?;
-    Ok(crate::verify::verify_provenance(
+    let provider_key = verify_accounts(
         attestation,
-        &registry.view(),
+        registry_account,
+        provider_key_account,
         coalition_key,
-        &provider_account(provider_id).to_bytes(),
-    )?)
+    )?;
+    Ok(check_provider(provider_key.as_ref(), provider_id)?)
 }
 
-/// The registry account an attestation names, loaded and checked not to be retired by the round.
-fn load_live_registry<'a>(
+/// The checks of [`crate::verify()`] in the same order, with the version's retirement among them.
+/// Returns the provider key that signed.
+fn verify_accounts(
     attestation: &Attestation,
-    registry_account: &'a AccountInfo<'_>,
-) -> Result<RegistryAccount<'a>, AccountError> {
+    registry_account: &AccountInfo<'_>,
+    provider_key_account: Option<&AccountInfo<'_>>,
+    coalition_key: Option<&CoalitionKey>,
+) -> Result<Option<ProviderKey>, AccountError> {
     let registry = RegistryAccount::load(registry_account)?;
+    let provider_key = provider_key_account.map(load_provider_key).transpose()?;
+
+    check_signature_format(attestation)?;
     if attestation.payload.registry_version != registry.version() {
         return Err(AttestationError::InvalidRegistryVersion.into());
     }
@@ -384,16 +439,22 @@ fn load_live_registry<'a>(
     if registry.retired_by(round_secs) {
         return Err(AttestationError::RegistryRetired.into());
     }
-    Ok(registry)
+    verify_signers(
+        attestation,
+        &registry.view(),
+        provider_key.as_ref(),
+        coalition_key,
+    )?;
+    Ok(provider_key)
 }
 
-/// Verify an aggregate over an arbitrary message hash from the `Registry` account (dispute /
-/// slash).
+/// Verify an aggregate over an arbitrary message hash from the same accounts (dispute / slash).
 ///
 /// `Ok(true)` = valid, `Ok(false)` = invalid (slashable), `Err` = malformed account or input. A
 /// wrong `coalition_key` is an `Err`, not an `Ok(false)` verdict.
 pub fn verify_aggregate_over_hash_accounts(
     registry_account: &AccountInfo<'_>,
+    provider_key_account: Option<&AccountInfo<'_>>,
     signature: &SchnorrSignature,
     message_hash: &[u8; 32],
     registry_version: u32,
@@ -404,9 +465,11 @@ pub fn verify_aggregate_over_hash_accounts(
     if view.version != registry_version {
         return Err(AccountError::InvalidRegistryAccount);
     }
+    let provider_key = provider_key_account.map(load_provider_key).transpose()?;
     Ok(verify_aggregate_over_hash_resolved(
         &view,
         signature,
+        provider_key.as_ref(),
         message_hash,
         coalition_key,
     )?)
@@ -417,23 +480,15 @@ mod tests {
     use super::*;
     use crate::bitmap::{for_each_set_bit, Bitmap};
     use crate::fixtures::{
-        COMMITMENT, PUBKEYS, REDUNDANCY_BUFFER, REGISTERED_NODE_COUNT, REGISTRY_VERSION, S,
-        SIGNATURES_REQUIRED, SIGNERS_BITMAP, SOURCE_ID, TIMESTAMP, VALUE,
+        COMMITMENT, NODE_BITMAP, PUBKEYS, REDUNDANCY_BUFFER, REGISTERED_NODE_COUNT,
+        REGISTRY_VERSION, S, SIGNATURES_REQUIRED, SOURCE_ID, TIMESTAMP, VALUE,
     };
     use crate::payload::AttestationPayload;
-    use crate::state::PROVIDER_BIT_BASE;
 
     /// The program sizes a snapshot to its members: the table holds exactly `node_count`.
     const EXACT_FIT: usize = REGISTERED_NODE_COUNT as usize;
     /// A table with room to spare, which the verifier reads the same way.
-    const SPARE_CAPACITY: usize = 96;
-
-    fn node_account(index: usize) -> [u8; 32] {
-        let mut account = [0u8; 32];
-        account[0] = 0xa0;
-        account[31] = index as u8;
-        account
-    }
+    const SPARE_CAPACITY: usize = 40;
 
     fn registry_pda(version: u32) -> (Pubkey, u8) {
         Pubkey::derive_program_address(
@@ -450,14 +505,13 @@ mod tests {
         data[REGISTRY_VERSION_OFFSET..REGISTRY_VERSION_OFFSET + 4]
             .copy_from_slice(&version.to_le_bytes());
         data[REGISTRY_NODE_COUNT_OFFSET] = REGISTERED_NODE_COUNT as u8;
-        data[REGISTRY_PROVIDER_COUNT_OFFSET] = 0;
         data[REGISTRY_REDUNDANCY_BUFFER_OFFSET] = REDUNDANCY_BUFFER;
         data[REGISTRY_BUMP_OFFSET] = bump;
         for (index, (x, y)) in PUBKEYS.iter().enumerate().take(capacity) {
-            let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_MEMBER_LEN;
-            data[offset..offset + 32].copy_from_slice(&node_account(index));
-            data[offset + 32..offset + 64].copy_from_slice(x);
-            data[offset + 64..offset + 96].copy_from_slice(y);
+            let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_NODE_LEN;
+            data[offset..offset + 4].copy_from_slice(&(index as u32 + 100).to_le_bytes());
+            data[offset + 4..offset + 36].copy_from_slice(x);
+            data[offset + 36..offset + 68].copy_from_slice(y);
         }
         data
     }
@@ -474,14 +528,15 @@ mod tests {
             signature: SchnorrSignature {
                 agg_sig_s: S,
                 commitment: COMMITMENT,
-                signers_bitmap: SIGNERS_BITMAP,
+                node_bitmap: NODE_BITMAP,
+                provider_key_id: 0,
             },
         }
     }
 
     fn fixture_coalition_key() -> CoalitionKey {
         let mut signers = Vec::new();
-        for_each_set_bit(Bitmap::load(&SIGNERS_BITMAP), |bit| {
+        for_each_set_bit(Bitmap::new(NODE_BITMAP), |bit| {
             signers.push(PUBKEYS[bit]);
             Ok::<(), AttestationError>(())
         })
@@ -538,131 +593,132 @@ mod tests {
         use sha2::{Digest, Sha256};
         let registry: [u8; 8] = Sha256::digest(b"account:Registry")[..8].try_into().unwrap();
         assert_eq!(registry, REGISTRY_DISCRIMINATOR);
+        let key: [u8; 8] = Sha256::digest(b"account:ProviderKey")[..8]
+            .try_into()
+            .unwrap();
+        assert_eq!(key, PROVIDER_KEY_DISCRIMINATOR);
     }
 
     #[test]
     fn layout_constants_match_the_program_registry() {
-        // 8 discriminator + grace(8) + active_from(8) + version(4) + node_count(1)
-        // + provider_count(1) + buffer(1) + bump(1), then 96-byte records.
+        // 8 discriminator + grace(8) + active_from(8) + version(4) + node_count(1) + buffer(1)
+        // + bump(1) + min_signatures(1) + root(32), then 68-byte records.
         assert_eq!(REGISTRY_NODE_COUNT_OFFSET, 28);
-        assert_eq!(REGISTRY_PROVIDER_COUNT_OFFSET, 29);
-        assert_eq!(REGISTRY_NODES_OFFSET, 32);
-        assert_eq!(REGISTRY_MEMBER_LEN, 96);
-        assert_eq!(registry_account_len(0), 32);
-        assert_eq!(registry_account_len(1), 128);
-        assert_eq!(registry_account_len(106), 10_208);
-        assert_eq!(registry_account_len(MAX_REGISTRY_NODES), 24_608);
+        assert_eq!(REGISTRY_REDUNDANCY_BUFFER_OFFSET, 29);
+        assert_eq!(REGISTRY_BUMP_OFFSET, 30);
+        assert_eq!(REGISTRY_MIN_SIGNATURES_OFFSET, 31);
+        assert_eq!(REGISTRY_ROOT_OFFSET, 32);
+        assert_eq!(REGISTRY_NODES_OFFSET, 64);
+        assert_eq!(registry_account_len(0), 64);
+        assert_eq!(registry_account_len(1), 132);
+        assert_eq!(registry_account_len(NODE_SLOTS), 4_416);
     }
 
     #[test]
-    fn member_table_matches_raw_account_bytes() {
+    fn root_and_min_signatures_are_read_from_the_header() {
+        let mut accounts = Accounts::new();
+        {
+            let info = accounts.registry();
+            let registry = RegistryAccount::load(&info).unwrap();
+            assert_eq!((registry.root(), registry.min_signatures()), (None, 0));
+        }
+        accounts.registry_data[32..64].copy_from_slice(&[0xab; 32]);
+        accounts.registry_data[31] = 5;
+        let info = accounts.registry();
+        let registry = RegistryAccount::load(&info).unwrap();
+        assert_eq!(registry.root(), Some([0xab; 32]));
+        assert_eq!(registry.min_signatures(), 5);
+        assert_eq!(registry.nodes()[0].xy(), PUBKEYS[0]);
+    }
+
+    #[test]
+    fn node_table_matches_raw_account_bytes() {
         let mut accounts = Accounts::with_capacity(SPARE_CAPACITY);
         let info = accounts.registry();
         let registry = RegistryAccount::load(&info).expect("load registry");
         let view = registry.view();
-        let data = registry.bytes();
 
         assert_eq!(view.version, REGISTRY_VERSION);
-        assert_eq!(view.node_count, REGISTERED_NODE_COUNT as u16);
+        assert_eq!(view.node_count, REGISTERED_NODE_COUNT as u8);
         assert_eq!(view.redundancy_buffer, REDUNDANCY_BUFFER);
-        // The tables are the counted slots; spare capacity belongs to neither.
+        // The table is the counted slots; spare capacity is not part of it.
         assert_eq!(view.nodes.len(), REGISTERED_NODE_COUNT as usize);
-        assert_eq!((view.provider_count, view.providers.len()), (0, 0));
         for (index, node) in view.nodes.iter().enumerate() {
-            let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_MEMBER_LEN;
-            assert_eq!(node.account[..], data[offset..offset + 32]);
-            assert_eq!(node.x[..], data[offset + 32..offset + 64]);
-            assert_eq!(node.y[..], data[offset + 64..offset + 96]);
-        }
-        for (index, node) in view
-            .nodes
-            .iter()
-            .enumerate()
-            .take(REGISTERED_NODE_COUNT as usize)
-        {
-            assert_eq!(node.account, node_account(index));
+            assert_eq!(node.member_id(), index as u32 + 100);
             assert_eq!(node.xy(), PUBKEYS[index]);
         }
     }
 
-    /// `nodes` node records then `providers` provider records, each `(account byte, live)`.
-    fn two_segment_data(nodes: &[Option<u8>], providers: &[Option<u8>]) -> Vec<u8> {
-        let mut data = registry_account_data(REGISTRY_VERSION, nodes.len() + providers.len());
-        data[REGISTRY_NODE_COUNT_OFFSET] = nodes.len() as u8;
-        data[REGISTRY_PROVIDER_COUNT_OFFSET] = providers.len() as u8;
-        for (index, record) in nodes.iter().chain(providers).enumerate() {
-            let offset = REGISTRY_NODES_OFFSET + index * REGISTRY_MEMBER_LEN;
-            let fill = record.map_or([0u8; 96], |byte| [byte; 96]);
-            data[offset..offset + REGISTRY_MEMBER_LEN].copy_from_slice(&fill);
+    #[test]
+    fn member_id_is_bounded_by_node_count_and_refuses_holes() {
+        let mut accounts = Accounts::new();
+        accounts.registry_data[REGISTRY_NODES_OFFSET + REGISTRY_NODE_LEN
+            ..REGISTRY_NODES_OFFSET + 2 * REGISTRY_NODE_LEN]
+            .fill(0);
+        let info = accounts.registry();
+        let registry = RegistryAccount::load(&info).unwrap();
+        assert_eq!(registry.member_id(0), Ok(100));
+        for index in [1, REGISTERED_NODE_COUNT as usize, NODE_SLOTS] {
+            assert_eq!(
+                registry.member_id(index),
+                Err(AccountError::Attestation(
+                    AttestationError::InvalidNodeIndex
+                ))
+            );
         }
+    }
+
+    fn provider_key_data(key: &ProviderKey) -> Vec<u8> {
+        let mut data = PROVIDER_KEY_DISCRIMINATOR.to_vec();
+        data.extend_from_slice(&key.key_id.to_le_bytes());
+        data.extend_from_slice(&key.member_id.to_le_bytes());
+        data.extend_from_slice(&key.x);
+        data.extend_from_slice(&key.y);
+        data.extend_from_slice(&key.active_from.to_le_bytes());
+        data.extend_from_slice(&key.revoked_at.to_le_bytes());
+        data.extend_from_slice(&[7; 9]); // added_seq, revoked_seq, bump
         data
     }
 
     #[test]
-    fn the_provider_table_follows_the_node_table() {
-        // Three nodes, provider slot 0 reserved (a hole), a provider at slot 1: five records.
-        let mut accounts = Accounts::new();
-        accounts.registry_data = two_segment_data(&[Some(1), Some(2), Some(3)], &[None, Some(9)]);
-        assert_eq!(accounts.registry_data.len(), registry_account_len(5));
-        let info = accounts.registry();
-        let registry = RegistryAccount::load(&info).unwrap();
-        let view = registry.view();
-        assert_eq!((view.node_count, view.provider_count), (3, 2));
-        assert_eq!(registry.providers()[1].account, [9; 32]);
-        assert_eq!(view.signer(2).unwrap().account, [3; 32]);
-        assert_eq!(view.signer(PROVIDER_BIT_BASE + 1).unwrap().account, [9; 32]);
-        // Bit 3 is past the node table, though the record after node 2 exists (it is a provider's).
-        assert!(view.signer(3).is_err());
-        assert!(view.signer(PROVIDER_BIT_BASE).is_err());
-        assert!(view.signer(PROVIDER_BIT_BASE + 2).is_err());
-        assert_eq!(view.live_slots().as_slice(), &[0, 1, 2]);
-        assert!(registry.node_key(3).is_err());
-    }
-
-    #[test]
-    fn segment_counts_are_bounded_by_the_bitmap_and_the_table() {
-        let load = |data: Vec<u8>| {
-            let mut accounts = Accounts::new();
-            accounts.registry_data = data;
-            let info = accounts.registry();
-            RegistryAccount::load(&info).map(|_| ())
+    fn a_provider_key_account_is_read_and_framed() {
+        let key = ProviderKey {
+            key_id: 0x0102_0304,
+            member_id: 9,
+            x: [1; 32],
+            y: [2; 32],
+            active_from: 1_705_000_000,
+            revoked_at: 1_706_000_000,
         };
-        // More node slots than the node segment has bits.
-        let mut data = two_segment_data(&[Some(1); 65], &[]);
+        let load = |owner: &Pubkey, mut data: Vec<u8>| {
+            let (address, mut lamports) = (Pubkey::new_from_array([3; 32]), 1);
+            let info = AccountInfo::new(
+                &address,
+                false,
+                false,
+                &mut lamports,
+                &mut data,
+                owner,
+                false,
+            );
+            load_provider_key(&info)
+        };
+        let data = provider_key_data(&key);
+        assert_eq!(data.len(), PROVIDER_KEY_ACCOUNT_LEN);
+        assert_eq!(load(&PROGRAM_ID, data.clone()), Ok(key));
         assert_eq!(
-            load(data.clone()),
-            Err(AccountError::InvalidRegistryAccount)
+            load(&Pubkey::new_from_array([9; 32]), data.clone()),
+            Err(AccountError::InvalidAccountOwner)
         );
-        data[REGISTRY_NODE_COUNT_OFFSET] = 64;
-        assert_eq!(load(data), Ok(()));
-        // More provider slots than the provider segment has bits.
-        let mut data = two_segment_data(&[], &[Some(1); 192]);
-        assert_eq!(load(data.clone()), Ok(()));
-        data[REGISTRY_PROVIDER_COUNT_OFFSET] = 193;
-        data.extend_from_slice(&[1u8; 96]);
-        assert_eq!(load(data), Err(AccountError::InvalidRegistryAccount));
-        // Together the counts must fit the table.
-        let mut data = two_segment_data(&[Some(1); 3], &[None, Some(2)]);
-        data[REGISTRY_PROVIDER_COUNT_OFFSET] = 3;
-        assert_eq!(load(data), Err(AccountError::InvalidRegistryAccount));
-    }
-
-    #[test]
-    fn node_key_is_bounded_by_node_count() {
-        let mut accounts = Accounts::new();
-        let info = accounts.registry();
-        let registry = RegistryAccount::load(&info).unwrap();
-        assert_eq!(
-            registry.node_key(0).unwrap(),
-            Pubkey::new_from_array(node_account(0))
-        );
-        assert_eq!(
-            registry
-                .node_key(REGISTERED_NODE_COUNT as usize)
-                .unwrap_err(),
-            AccountError::Attestation(AttestationError::InvalidNodeIndex)
-        );
-        assert!(registry.node_key(MAX_REGISTRY_NODES).is_err());
+        let (mut longer, mut other_type) = (data.clone(), data.clone());
+        longer.push(0);
+        other_type[..8].copy_from_slice(&REGISTRY_DISCRIMINATOR);
+        for bad in [data[..104].to_vec(), longer, other_type, Vec::new()] {
+            assert_eq!(
+                load(&PROGRAM_ID, bad),
+                Err(AccountError::InvalidProviderKeyAccount)
+            );
+        }
     }
 
     #[test]
@@ -714,8 +770,8 @@ mod tests {
 
     #[test]
     fn registry_capacity_is_bounded_by_the_bitmap_and_by_node_count() {
-        // More records than a 256-bit bitmap can address.
-        let mut accounts = Accounts::with_capacity(MAX_REGISTRY_NODES + 1);
+        // More records than the bitmap can address.
+        let mut accounts = Accounts::with_capacity(NODE_SLOTS + 1);
         let info = accounts.registry();
         assert_eq!(
             RegistryAccount::load(&info).unwrap_err(),
@@ -733,10 +789,10 @@ mod tests {
 
     #[test]
     fn verification_does_not_depend_on_table_capacity() {
-        for capacity in [EXACT_FIT, SPARE_CAPACITY, MAX_REGISTRY_NODES] {
+        for capacity in [EXACT_FIT, SPARE_CAPACITY, NODE_SLOTS] {
             let mut accounts = Accounts::with_capacity(capacity);
             let registry = accounts.registry();
-            verify_attestation(&fixture_attestation(), &registry, None)
+            verify_attestation(&fixture_attestation(), &registry, None, None)
                 .unwrap_or_else(|e| panic!("capacity {capacity} must verify: {e:?}"));
         }
     }
@@ -745,7 +801,7 @@ mod tests {
     fn verify_attestation_accepts_fixture() {
         let mut accounts = Accounts::new();
         let registry = accounts.registry();
-        verify_attestation(&fixture_attestation(), &registry, None)
+        verify_attestation(&fixture_attestation(), &registry, None, None)
             .expect("account-path fixture must verify");
     }
 
@@ -755,13 +811,13 @@ mod tests {
         let registry = accounts.registry();
         let attestation = fixture_attestation();
         let key = fixture_coalition_key();
-        verify_attestation(&attestation, &registry, Some(&key))
+        verify_attestation(&attestation, &registry, None, Some(&key))
             .expect("keyed account path must verify");
 
         let mut bad = key;
         bad.x[0] ^= 0x01;
         assert_eq!(
-            verify_attestation(&attestation, &registry, Some(&bad)).unwrap_err(),
+            verify_attestation(&attestation, &registry, None, Some(&bad)).unwrap_err(),
             AccountError::Attestation(AttestationError::InvalidCoalitionKey)
         );
     }
@@ -771,7 +827,7 @@ mod tests {
         let mut accounts = Accounts::with_version(REGISTRY_VERSION + 1);
         let registry = accounts.registry();
         assert_eq!(
-            verify_attestation(&fixture_attestation(), &registry, None).unwrap_err(),
+            verify_attestation(&fixture_attestation(), &registry, None, None).unwrap_err(),
             AccountError::Attestation(AttestationError::InvalidRegistryVersion)
         );
     }
@@ -781,7 +837,7 @@ mod tests {
         let mut accounts = Accounts::new();
         let signers: Vec<usize> = {
             let mut bits = Vec::new();
-            for_each_set_bit(Bitmap::load(&SIGNERS_BITMAP), |bit| {
+            for_each_set_bit(Bitmap::new(NODE_BITMAP), |bit| {
                 bits.push(bit);
                 Ok::<(), AttestationError>(())
             })
@@ -793,14 +849,14 @@ mod tests {
             .unwrap();
         // Put a non-signer's key in a signer's slot: the sum no longer matches the signature.
         let (a, b) = (
-            REGISTRY_NODES_OFFSET + signers[0] * REGISTRY_MEMBER_LEN + 32,
-            REGISTRY_NODES_OFFSET + non_signer * REGISTRY_MEMBER_LEN + 32,
+            REGISTRY_NODES_OFFSET + signers[0] * REGISTRY_NODE_LEN + 4,
+            REGISTRY_NODES_OFFSET + non_signer * REGISTRY_NODE_LEN + 4,
         );
         let replacement = accounts.registry_data[b..b + 64].to_vec();
         accounts.registry_data[a..a + 64].copy_from_slice(&replacement);
         let registry = accounts.registry();
         assert_eq!(
-            verify_attestation(&fixture_attestation(), &registry, None).unwrap_err(),
+            verify_attestation(&fixture_attestation(), &registry, None, None).unwrap_err(),
             AccountError::Attestation(AttestationError::InvalidAggregateSignature)
         );
     }
@@ -812,7 +868,7 @@ mod tests {
         attestation.payload.value[31] ^= 0x01;
         let registry = accounts.registry();
         assert_eq!(
-            verify_attestation(&attestation, &registry, None).unwrap_err(),
+            verify_attestation(&attestation, &registry, None, None).unwrap_err(),
             AccountError::Attestation(AttestationError::InvalidAggregateSignature)
         );
     }
@@ -828,6 +884,7 @@ mod tests {
         for coalition_key in [None, Some(&key)] {
             assert!(verify_aggregate_over_hash_accounts(
                 &registry,
+                None,
                 &attestation.signature,
                 &message_hash,
                 REGISTRY_VERSION,
@@ -841,6 +898,7 @@ mod tests {
         assert_eq!(
             verify_aggregate_over_hash_accounts(
                 &registry,
+                None,
                 &attestation.signature,
                 &message_hash,
                 REGISTRY_VERSION,
@@ -861,6 +919,7 @@ mod tests {
 
         assert!(!verify_aggregate_over_hash_accounts(
             &registry,
+            None,
             &attestation.signature,
             &message_hash,
             REGISTRY_VERSION,
@@ -877,6 +936,7 @@ mod tests {
         assert_eq!(
             verify_aggregate_over_hash_accounts(
                 &registry,
+                None,
                 &attestation.signature,
                 &attestation.message_hash(),
                 REGISTRY_VERSION + 1,
@@ -899,6 +959,7 @@ mod tests {
         let registry = accounts.registry();
         assert!(!verify_aggregate_over_hash_accounts(
             &registry,
+            None,
             &signature,
             &message_hash,
             REGISTRY_VERSION,
@@ -916,13 +977,12 @@ mod tests {
         let message_hash = attestation.message_hash();
         let mut signature = attestation.signature;
         signature.agg_sig_s = INVALID_SCALAR;
-        let mut bitmap = Bitmap::load(&signature.signers_bitmap);
-        bitmap.set_bit(REGISTERED_NODE_COUNT as usize);
-        signature.signers_bitmap = bitmap.to_bytes();
+        signature.node_bitmap |= 1 << REGISTERED_NODE_COUNT;
         let registry = accounts.registry();
         assert_eq!(
             verify_aggregate_over_hash_accounts(
                 &registry,
+                None,
                 &signature,
                 &message_hash,
                 REGISTRY_VERSION,
@@ -964,7 +1024,7 @@ mod tests {
             assert_eq!(registry.retired_by(round), !verifies);
             assert_eq!(registry.is_active_at(round), active);
             drop(registry);
-            let result = verify_attestation(&fixture_attestation(), &info, None);
+            let result = verify_attestation(&fixture_attestation(), &info, None, None);
             if verifies {
                 result.unwrap_or_else(|e| {
                     panic!("[{active_from}, {grace_active_until}) must verify: {e:?}")
@@ -990,6 +1050,7 @@ mod tests {
         let info = accounts.registry();
         assert!(verify_aggregate_over_hash_accounts(
             &info,
+            None,
             &attestation.signature,
             &message_hash,
             REGISTRY_VERSION,
@@ -998,41 +1059,17 @@ mod tests {
         .unwrap());
     }
 
-    /// The 0.3 layout, a fixed 256-address table of 8,208 bytes, is not a whole number of member
-    /// records, so it fails closed instead of being misread.
-    #[test]
-    fn a_registry_in_the_previous_layout_is_rejected() {
-        let mut data = vec![0u8; 8_208];
-        data[..DISCRIMINATOR_LEN].copy_from_slice(&REGISTRY_DISCRIMINATOR);
-        let key = registry_pda(REGISTRY_VERSION).0;
-        let mut lamports = 1u64;
-        let info = AccountInfo::new(
-            &key,
-            false,
-            false,
-            &mut lamports,
-            &mut data,
-            &PROGRAM_ID,
-            false,
-        );
-        assert_eq!(
-            RegistryAccount::load(&info).unwrap_err(),
-            AccountError::InvalidRegistryAccount
-        );
-    }
-
     /// The genesis version has no members: a bare header.
     #[test]
     fn an_empty_registry_is_a_bare_header() {
         let mut accounts = Accounts::with_capacity(0);
-        accounts.registry_data[REGISTRY_NODE_COUNT_OFFSET..REGISTRY_NODE_COUNT_OFFSET + 2]
-            .copy_from_slice(&0u16.to_le_bytes());
+        accounts.registry_data[REGISTRY_NODE_COUNT_OFFSET] = 0;
         assert_eq!(accounts.registry_data.len(), REGISTRY_HEADER_LEN);
         let info = accounts.registry();
         let registry = RegistryAccount::load(&info).unwrap();
         assert!(registry.nodes().is_empty());
         assert_eq!(registry.view().node_count, 0);
-        assert!(registry.node_key(0).is_err());
+        assert!(registry.member_id(0).is_err());
     }
 
     #[test]
@@ -1043,6 +1080,7 @@ mod tests {
             AccountError::InvalidAccountOwner,
             AccountError::InvalidRegistryAccount,
             AccountError::InvalidRegistryPda,
+            AccountError::InvalidProviderKeyAccount,
         ];
         let codes: Vec<u32> = errors.iter().map(AccountError::code).collect();
         let mut sorted = codes.clone();
@@ -1066,6 +1104,7 @@ mod tests {
             AccountError::InvalidAccountOwner,
             AccountError::InvalidRegistryAccount,
             AccountError::InvalidRegistryPda,
+            AccountError::InvalidProviderKeyAccount,
         ];
 
         for error in errors {

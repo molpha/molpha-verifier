@@ -3,13 +3,12 @@
 #[allow(dead_code)]
 mod fixtures;
 
-use ethnum::U256;
 use libsecp256k1::PublicKey;
 use molpha_verifier::{
     bitmap::{derive_group_bitmap, effective_selection_size, for_each_set_bit, Bitmap},
     coalition::{public_key_from_affine_xy, CoalitionAccumulator, CoalitionKey},
     message::compute_message_hash,
-    payload::{AttestationPayload, SchnorrSignature},
+    payload::AttestationPayload,
     scalar::{
         mul_mod, secp256k1_ecdsa_normalize_low_s, secp256k1_scalar_is_valid_nonzero,
         secp256k1_scalar_reduce_be,
@@ -74,17 +73,8 @@ fn popcount_manual(bitmap: &Bitmap) -> u32 {
     count
 }
 
-fn bits_in_range(bitmap: &Bitmap, node_count: u32) -> bool {
-    bitmap.validate_upper_bits_clear(node_count).is_ok()
-}
-
-fn full_mask_bitmap(node_count: u32) -> Bitmap {
-    let mask = if node_count == 256 {
-        U256::MAX
-    } else {
-        (U256::from(1u8) << node_count) - U256::from(1u8)
-    };
-    Bitmap::load(&mask.to_be_bytes())
+fn full_mask(node_count: u32) -> Bitmap {
+    Bitmap::new(u64::MAX >> (64 - node_count))
 }
 
 fn arb_attestation_payload() -> impl Strategy<Value = AttestationPayload> {
@@ -108,66 +98,31 @@ fn arb_attestation_payload() -> impl Strategy<Value = AttestationPayload> {
         )
 }
 
-fn arb_schnorr_signature() -> impl Strategy<Value = SchnorrSignature> {
-    (any::<[u8; 32]>(), any::<[u8; 20]>(), any::<[u8; 32]>()).prop_map(
-        |(agg_sig_s, commitment, signers_bitmap)| SchnorrSignature {
-            agg_sig_s,
-            commitment,
-            signers_bitmap,
-        },
-    )
-}
-
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
-    fn bitmap_store_load_roundtrip(bytes in any::<[u8; 32]>()) {
-        let loaded = Bitmap::load(&bytes);
-        prop_assert_eq!(loaded.to_bytes(), bytes);
-    }
-
-    #[test]
-    fn bitmap_set_and_clear_bit(pos in 0usize..256) {
+    fn bitmap_set_and_clear_bit(pos in 0usize..64) {
         let mut bm = Bitmap::EMPTY;
         bm.set_bit(pos);
         prop_assert!(bm.bit_set(pos));
+        prop_assert_eq!(bm.popcount(), 1);
         bm.clear_bit(pos);
-        prop_assert!(!bm.bit_set(pos));
+        prop_assert_eq!(bm, Bitmap::EMPTY);
     }
 
     #[test]
-    fn bitmap_popcount_matches_manual_iteration(bytes in any::<[u8; 32]>()) {
-        let bm = Bitmap::load(&bytes);
+    fn bitmap_popcount_and_rank_match_manual_iteration(bits in any::<u64>()) {
+        let bm = Bitmap::new(bits);
         prop_assert_eq!(bm.popcount(), popcount_manual(&bm));
-    }
-
-    #[test]
-    fn bitmap_is_subset_matches_u256_semantics(
-        sub in any::<[u8; 32]>(),
-        sup in any::<[u8; 32]>(),
-    ) {
-        let sub_bm = Bitmap::load(&sub);
-        let sup_bm = Bitmap::load(&sup);
-        let sub_u = U256::from_be_bytes(sub);
-        let sup_u = U256::from_be_bytes(sup);
-        prop_assert_eq!(sub_bm.is_subset(&sup_bm), (sub_u & !sup_u) == U256::ZERO);
-    }
-
-    #[test]
-    fn validate_upper_bits_clear_accepts_in_range(
-        node_count in 1u32..=256,
-        bits in prop::collection::btree_set(any::<usize>(), 0..32),
-    ) {
-        let mut bm = Bitmap::EMPTY;
-        for &pos in &bits {
-            if (pos as u32) < node_count {
-                bm.set_bit(pos);
-            }
-        }
-        if bits.iter().all(|&pos| (pos as u32) < node_count) {
-            prop_assert!(bm.validate_upper_bits_clear(node_count).is_ok());
-        }
+        let mut rank = 0;
+        for_each_set_bit(bm, |bit| {
+            assert_eq!(bm.nth_set_bit(rank), Some(bit));
+            rank += 1;
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .unwrap();
+        prop_assert_eq!(bm.nth_set_bit(rank), None);
     }
 
     #[test]
@@ -199,28 +154,13 @@ proptest! {
     #[test]
     fn derive_group_bitmap_popcount_and_range(
         seed in any::<[u8; 32]>(),
-        node_count in 1u32..=256,
-        group_size in 0u32..=256,
+        node_count in 1u32..=64,
+        group_size in 0u32..=64,
     ) {
         prop_assume!(group_size <= node_count);
         let bitmap = derive_group_bitmap(&seed, node_count, group_size).unwrap();
         prop_assert_eq!(bitmap.popcount(), group_size);
-        prop_assert!(bits_in_range(&bitmap, node_count));
-    }
-
-    #[test]
-    fn derive_group_bitmap_at_limb_boundaries(seed in any::<[u8; 32]>()) {
-        for node_count in [1u32, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256] {
-            for group_size in [0, 1, node_count / 2, node_count - 1, node_count] {
-                let bitmap = derive_group_bitmap(&seed, node_count, group_size).unwrap();
-                prop_assert_eq!(
-                    bitmap.popcount(),
-                    group_size,
-                    "n={} g={}", node_count, group_size,
-                );
-                prop_assert!(bits_in_range(&bitmap, node_count), "n={} g={}", node_count, group_size);
-            }
-        }
+        prop_assert!(bitmap.is_subset(&full_mask(node_count)));
     }
 
     #[test]
@@ -236,14 +176,7 @@ proptest! {
         let direct = derive_group_bitmap(&seed, node_count, group_size).unwrap();
         let excluded =
             derive_group_bitmap(&seed, node_count, node_count - group_size).unwrap();
-        let full = full_mask_bitmap(node_count);
-        let full_bytes = full.to_bytes();
-        let excluded_bytes = excluded.to_bytes();
-        let mut complement_bytes = [0u8; 32];
-        for i in 0..32 {
-            complement_bytes[i] = full_bytes[i] ^ excluded_bytes[i];
-        }
-        prop_assert_eq!(direct, Bitmap::load(&complement_bytes));
+        prop_assert_eq!(direct, full_mask(node_count).subtract(&excluded));
     }
 
     #[test]
@@ -257,11 +190,9 @@ proptest! {
     ) {
         let registry = RegistryView {
             version: registry_version,
-            node_count: node_count as u16,
-            provider_count: 0,
+            node_count: node_count as u8,
             redundancy_buffer,
             nodes: &[],
-            providers: &[],
         };
         let a = derive_selection_bitmap(
             &source_id,
@@ -398,12 +329,17 @@ proptest! {
     }
 
     #[test]
-    fn compute_message_hash_is_deterministic(
+    fn the_message_binds_the_signers(
         payload in arb_attestation_payload(),
-        signature in arb_schnorr_signature(),
+        nodes in any::<u64>(),
+        other_nodes in any::<u64>(),
+        key in any::<u32>(),
+        other_key in any::<u32>(),
     ) {
-        let a = compute_message_hash(&payload, signature.signers_bitmap);
-        let b = compute_message_hash(&payload, signature.signers_bitmap);
-        prop_assert_eq!(a, b);
+        let hash = compute_message_hash(&payload, nodes, key);
+        prop_assert_eq!(hash, compute_message_hash(&payload, nodes, key));
+        if (nodes, key) != (other_nodes, other_key) {
+            prop_assert_ne!(hash, compute_message_hash(&payload, other_nodes, other_key));
+        }
     }
 }

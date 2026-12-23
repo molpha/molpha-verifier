@@ -2,14 +2,13 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 //!
 //! Framework-agnostic: the caller owns registry account types and passes plain data.
-//! Verify via [`verify()`] with a [`RegistryView`] of the registry snapshot the attestation
-//! names. Each member of the snapshot ([`NodeEntry`]) carries the member's account address and
-//! secp256k1 key, and each set bit of the signers bitmap binds to `registry.nodes[bit]`, so
-//! signers are resolved from the snapshot itself.
+//! Verify via [`verify()`] with a [`RegistryView`] of the registry snapshot the attestation names
+//! and, when a data provider co-signed, the [`ProviderKey`] it names.
 //!
-//! The 256 bits split in two: bits `[0, 64)` are operator nodes; bits `[64, 256)` are provider
-//! signers, whose keys join the aggregate. Every set bit counts toward `signatures_required`, but
-//! at most one provider bit may be set, so a provider round is `signatures_required - 1` nodes
+//! A signature names its signers in two fields. `node_bitmap` holds the nodes: bit `i` binds to
+//! `registry.nodes[i]`, so nodes are resolved from the snapshot itself. `provider_key_id` is the
+//! permanent number of one provider key, or 0. The provider's key joins the aggregate and counts
+//! toward `signatures_required` like a node, so a provider round is `signatures_required - 1` nodes
 //! plus the provider. [`verify_provenance()`] additionally requires a named provider.
 //!
 //! With the `solana` feature, [`solana`] accepts `&AccountInfo` and performs owner /
@@ -21,8 +20,8 @@
 //! ```ignore
 //! use molpha_verifier::{verify, Attestation};
 //!
-//! // `registry.nodes`: the snapshot's member table; `coalition_key` is optional.
-//! verify(&attestation, &registry, Some(&coalition_key))?;
+//! // `registry.nodes`: the snapshot's node table; `coalition_key` is optional.
+//! verify(&attestation, &registry, provider_key.as_ref(), Some(&coalition_key))?;
 //! ```
 
 #[doc(hidden)]
@@ -77,6 +76,6 @@ pub use scalar::{
     secp256k1_scalar_is_valid_nonzero,
 };
 pub use selection::{
-    attestation_selection, check_quorum, derive_selection_bitmap, node_quorum, verify_selection,
-    SELECTION_SEED_PREFIX, SELECTION_WINDOW_MS,
+    check_quorum, derive_selection_bitmap, node_quorum, verify_selection, SELECTION_SEED_PREFIX,
+    SELECTION_WINDOW_MS,
 };

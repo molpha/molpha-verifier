@@ -7,8 +7,7 @@
 
 use borsh::BorshDeserialize;
 use molpha_verifier::{
-    compute_message_hash, fixtures, verify, Attestation, AttestationError, AttestationPayload,
-    SchnorrSignature,
+    fixtures, verify, Attestation, AttestationError, AttestationPayload, SchnorrSignature,
 };
 
 fn main() -> Result<(), AttestationError> {
@@ -44,30 +43,23 @@ fn main() -> Result<(), AttestationError> {
     );
     println!("timestamp:               {}", attestation.payload.timestamp);
 
-    let message_hash =
-        compute_message_hash(&attestation.payload, attestation.signature.signers_bitmap);
+    let message_hash = attestation.message_hash();
     println!("message_hash:             0x{}", hex_encode(&message_hash));
 
-    // The registry snapshot's member table: account address and (x, y) key per bit.
+    // The registry snapshot's node table: member id and (x, y) key per bit.
     let nodes: Vec<molpha_verifier::NodeEntry> = fixtures::PUBKEYS
         .iter()
         .enumerate()
-        .map(|(i, (x, y))| molpha_verifier::NodeEntry {
-            account: [i as u8; 32],
-            x: *x,
-            y: *y,
-        })
+        .map(|(i, (x, y))| molpha_verifier::NodeEntry::new(i as u32, *x, *y))
         .collect();
 
     let registry = molpha_verifier::RegistryView {
         version: fixtures::REGISTRY_VERSION,
-        node_count: fixtures::REGISTERED_NODE_COUNT as u16,
-        provider_count: 0,
+        node_count: fixtures::REGISTERED_NODE_COUNT as u8,
         redundancy_buffer: fixtures::REDUNDANCY_BUFFER,
         nodes: &nodes,
-        providers: &[],
     };
-    verify(&attestation, &registry, None)?;
+    verify(&attestation, &registry, None, None)?;
 
     println!("aggregate Schnorr signature: OK");
     Ok(())

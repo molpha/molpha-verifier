@@ -1,91 +1,57 @@
-//! Framework-agnostic registry snapshot view.
+//! Framework-agnostic registry snapshot and provider key records.
 //!
 //! Canonical account types live in the downstream program. Callers pass a [`RegistryView`] whose
-//! `nodes` carry each member's account address and secp256k1 key, so signers are resolved from
-//! the snapshot itself.
-//!
-//! # Records and bits
-//!
-//! The 256-bit signers bitmap splits in two, frozen by the protocol: bits `[0, NODE_SLOTS)` are
-//! operator nodes (node slot `i` at bit `i`), bits `[NODE_SLOTS, 256)` are provider signers
-//! (provider slot `p` at bit `NODE_SLOTS + p`). A snapshot stores the two segments as two compact
-//! tables, nodes then providers, so a provider costs no padding up to bit 64:
-//! [`RegistryView::signer`] maps a bit to its record. A set bit of either segment must name a live
-//! record. Every set bit counts toward the quorum (at most one of them a provider bit); only node
-//! bits take part in committee selection.
+//! `nodes` carry each node's secp256k1 key, so node signers are resolved from the snapshot itself.
+//! Providers are not in the registry: each provider key is its own [`ProviderKey`] record, which an
+//! attestation names by number and which is valid for a span of time, not for a registry version.
 
 use crate::error::AttestationError;
 
-/// Maximum registry records (signer bitmaps are 256-bit): node slots and provider slots together.
-pub const MAX_REGISTRY_NODES: usize = 256;
-
-/// Bits `[0, NODE_SLOTS)` belong to operator nodes, node slot `i` at bit `i`.
+/// Node slots of a registry version. Node slot `i` signs at bit `i` of the node bitmap.
 pub const NODE_SLOTS: usize = 64;
-
-/// Bit of provider slot 0; provider slot `p` signs at bit `PROVIDER_BIT_BASE + p`.
-pub const PROVIDER_BIT_BASE: usize = NODE_SLOTS;
-
-/// Provider slots (`p` in `0..MAX_PROVIDER_SLOTS`, at bits `64..256`).
-pub const MAX_PROVIDER_SLOTS: usize = MAX_REGISTRY_NODES - NODE_SLOTS;
 
 /// Secp256k1 affine coordinates `(x, y)`, big-endian.
 pub type SignerXy = ([u8; 32], [u8; 32]);
 
-/// Immutable, version-addressed registry snapshot.
+/// Immutable, version-addressed registry snapshot: the nodes of one version.
 ///
-/// A member keeps its slot (its signer bit) for as long as it is in the snapshot: removing a
-/// member leaves a vacant slot instead of moving the last member into it. Each segment counts its
-/// slots **holes included**: `node_count` is the highest live node slot + 1 (at most
-/// [`NODE_SLOTS`] on chain), `provider_count` the highest live provider slot + 1. The count of live
-/// **node** members is [`RegistryView::live_count`]. A hole is an all-zero [`NodeEntry`]; trailing
-/// holes are never stored, so the last record of each segment is live.
+/// A node keeps its slot (its signer bit) for as long as it is in the snapshot: removing a node
+/// leaves a vacant slot instead of moving the last one into it. `node_count` counts slots **holes
+/// included**, so it is the highest live slot + 1; the live nodes are [`RegistryView::live_count`].
+/// A hole is an all-zero [`NodeEntry`]. Trailing holes are never stored.
 ///
-/// `nodes` and `providers` are borrowed so on-chain callers can view the account's tables without
-/// copying (see [`NodeEntry::slice_from_bytes`]). Selection-only callers may pass `&[]` for both,
-/// which reads as a registry without holes; verification then fails with
+/// `nodes` is borrowed so on-chain callers can view the account's table without copying (see
+/// [`NodeEntry::slice_from_bytes`]). Selection-only callers may pass `&[]`, which reads as a
+/// registry without holes; verification then fails with
 /// [`AttestationError::InvalidSignersBitmap`].
 #[derive(Clone, Copy, Debug)]
 pub struct RegistryView<'a> {
     pub version: u32,
-    /// Node slots, holes included. Selection reads at most [`NODE_SLOTS`] of them.
-    pub node_count: u16,
-    /// Provider slots, holes included: provider slot `p` (bit `PROVIDER_BIT_BASE + p`) for
-    /// `p < provider_count`.
-    pub provider_count: u16,
+    /// Node slots, holes included. At most [`NODE_SLOTS`] are read.
+    pub node_count: u8,
     pub redundancy_buffer: u8,
     /// Node slots in order; only `nodes[..node_count]` is populated.
     pub nodes: &'a [NodeEntry],
-    /// Provider slots in order; only `providers[..provider_count]` is populated.
-    pub providers: &'a [NodeEntry],
 }
 
 impl RegistryView<'_> {
-    /// The member bound to signer bit `bit`: node slot `bit` when `bit < NODE_SLOTS`, else
-    /// provider slot `bit - PROVIDER_BIT_BASE`.
-    ///
-    /// Errors unless the slot is below its segment's count, its table covers it and it is live. A
-    /// hole is refused in both segments.
+    /// The node bound to signer bit `bit`. Errors unless the slot is below `node_count`, the table
+    /// covers it and it is live.
     #[inline(always)]
     pub fn signer(&self, bit: usize) -> Result<&NodeEntry, AttestationError> {
-        let (table, slot, count) = if bit < NODE_SLOTS {
-            (self.nodes, bit, self.node_count)
-        } else {
-            (self.providers, bit - PROVIDER_BIT_BASE, self.provider_count)
-        };
-        if slot >= usize::from(count) {
+        if bit >= usize::from(self.node_count) {
             return Err(AttestationError::InvalidSignersBitmap);
         }
-        match table.get(slot) {
-            Some(member) if !member.is_vacant() => Ok(member),
+        match self.nodes.get(bit) {
+            Some(node) if !node.is_vacant() => Ok(node),
             _ => Err(AttestationError::InvalidSignersBitmap),
         }
     }
 
-    /// The live **node** slots (`< NODE_SLOTS`) in ascending order. Providers are not nodes: they
-    /// are never selected and never counted toward the committee.
+    /// The live node slots in ascending order.
     ///
-    /// Without a member table (`nodes` shorter than the slots examined, for example the empty
-    /// slice of a selection-only caller) every node slot below `node_count` is taken to be live.
+    /// Without a node table (`nodes` shorter than the slots examined, for example the empty slice
+    /// of a selection-only caller) every slot below `node_count` is taken to be live.
     pub fn live_slots(&self) -> LiveSlots {
         let slots = usize::from(self.node_count).min(NODE_SLOTS);
         let mut out = LiveSlots {
@@ -95,14 +61,14 @@ impl RegistryView<'_> {
         let table = self.nodes.get(..slots);
         for slot in 0..slots {
             if table.is_none_or(|nodes| !nodes[slot].is_vacant()) {
-                out.slots[out.len] = slot as u16;
+                out.slots[out.len] = slot as u8;
                 out.len += 1;
             }
         }
         out
     }
 
-    /// Number of live node members (node slots minus the holes). Providers are not counted.
+    /// Number of live nodes (node slots minus the holes).
     pub fn live_count(&self) -> u32 {
         self.live_slots().len() as u32
     }
@@ -112,7 +78,7 @@ impl RegistryView<'_> {
 /// [`RegistryView::live_slots`].
 #[derive(Clone, Copy, Debug)]
 pub struct LiveSlots {
-    slots: [u16; NODE_SLOTS],
+    slots: [u8; NODE_SLOTS],
     len: usize,
 }
 
@@ -136,19 +102,20 @@ impl LiveSlots {
 
     /// The live slots as a slice, ascending.
     #[inline(always)]
-    pub fn as_slice(&self) -> &[u16] {
+    pub fn as_slice(&self) -> &[u8] {
         &self.slots[..self.len]
     }
 }
 
-/// One registry member: account pubkey plus secp256k1 affine coordinates (big-endian).
+/// One node of a registry version: its member id plus secp256k1 affine coordinates (big-endian).
 ///
-/// `repr(C)` with byte-array fields only: 96 bytes, alignment 1, laid out exactly like the
-/// program's registry member record, so account data can be reinterpreted in place.
+/// `repr(C)` with byte-array fields only: 68 bytes, alignment 1, laid out exactly like the
+/// program's node record, so account data can be reinterpreted in place.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeEntry {
-    pub account: [u8; 32],
+    /// Little-endian; see [`NodeEntry::member_id`].
+    pub id: [u8; 4],
     pub x: [u8; 32],
     pub y: [u8; 32],
 }
@@ -158,46 +125,106 @@ const _: () = assert!(core::mem::align_of::<NodeEntry>() == 1);
 
 impl NodeEntry {
     /// Serialized record length.
-    pub const LEN: usize = 96;
+    pub const LEN: usize = 68;
+
+    pub const fn new(member_id: u32, x: [u8; 32], y: [u8; 32]) -> Self {
+        Self {
+            id: member_id.to_le_bytes(),
+            x,
+            y,
+        }
+    }
+
+    /// The stable id of the member that holds the slot. Ids are never reused.
+    #[inline(always)]
+    pub const fn member_id(&self) -> u32 {
+        u32::from_le_bytes(self.id)
+    }
 
     #[inline(always)]
     pub fn xy(&self) -> SignerXy {
         (self.x, self.y)
     }
 
-    /// A hole: the slot of a removed member. Live members always carry a non-zero account.
+    /// A hole: the slot of a removed node. No point of the curve has `x = 0`, so a zero `x` is
+    /// never a key.
     #[inline(always)]
     pub fn is_vacant(&self) -> bool {
         // Four word reads: a byte-wise compare of 32 bytes costs far more on SBF.
-        let a = &self.account;
-        let word = |i: usize| {
-            u64::from_ne_bytes([
-                a[i],
-                a[i + 1],
-                a[i + 2],
-                a[i + 3],
-                a[i + 4],
-                a[i + 5],
-                a[i + 6],
-                a[i + 7],
-            ])
-        };
-        (word(0) | word(8) | word(16) | word(24)) == 0
+        let (words, _) = self.x.as_chunks::<8>();
+        words
+            .iter()
+            .fold(0, |acc, word| acc | u64::from_ne_bytes(*word))
+            == 0
     }
 
-    /// View packed 96-byte records as entries without copying.
+    /// View packed 68-byte records as entries without copying.
     ///
     /// `None` unless `bytes.len()` is a whole number of records.
     pub fn slice_from_bytes(bytes: &[u8]) -> Option<&[NodeEntry]> {
         if !bytes.len().is_multiple_of(Self::LEN) {
             return None;
         }
-        // SAFETY: `NodeEntry` is `repr(C)` over `[u8; 32]` fields only, so it has size `LEN`,
+        // SAFETY: `NodeEntry` is `repr(C)` over byte-array fields only, so it has size `LEN`,
         // alignment 1, no padding, and every bit pattern is valid. `bytes` holds exactly
         // `len / LEN` records, and the returned slice borrows `bytes`.
         Some(unsafe {
             core::slice::from_raw_parts(bytes.as_ptr().cast::<NodeEntry>(), bytes.len() / Self::LEN)
         })
+    }
+}
+
+/// The member id of the Molpha signer, the first member registered.
+pub const MOLPHA_SIGNER_ID: u32 = 0;
+
+/// One provider key, as every chain holds it.
+///
+/// `key_id` is permanent: a new key gets a new number, and a number never changes its key or its
+/// member. So a round signed with an old key verifies for good, whatever its provider uses today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderKey {
+    pub key_id: u32,
+    /// The provider that holds the key; [`MOLPHA_SIGNER_ID`] is the Molpha signer.
+    pub member_id: u32,
+    pub x: [u8; 32],
+    pub y: [u8; 32],
+    /// First second a round may be dated with this key, unix seconds.
+    pub active_from: u64,
+    /// First second a round may no longer be, or 0 while the key is not revoked.
+    pub revoked_at: u64,
+}
+
+impl ProviderKey {
+    #[inline(always)]
+    pub fn xy(&self) -> SignerXy {
+        (self.x, self.y)
+    }
+
+    /// Whether a round dated `ts` (unix seconds) may carry this key:
+    /// `active_from <= ts < revoked_at`. The verifying chain's clock plays no part.
+    pub fn check_active_at(&self, ts: u64) -> Result<(), AttestationError> {
+        if ts < self.active_from {
+            return Err(AttestationError::ProviderKeyNotActive);
+        }
+        if self.revoked_at != 0 && ts >= self.revoked_at {
+            return Err(AttestationError::ProviderKeyRevoked);
+        }
+        Ok(())
+    }
+}
+
+/// The key record an attestation's `provider_key_id` names, checked against what the caller
+/// passed: `None` for an attestation without a provider.
+#[inline(always)]
+pub(crate) fn named_provider_key(
+    provider_key_id: u32,
+    provider_key: Option<&ProviderKey>,
+) -> Result<Option<&ProviderKey>, AttestationError> {
+    match (provider_key_id, provider_key) {
+        (0, None) => Ok(None),
+        (0, Some(_)) => Err(AttestationError::UnexpectedProviderKey),
+        (id, Some(key)) if key.key_id == id => Ok(Some(key)),
+        _ => Err(AttestationError::UnknownProviderKey),
     }
 }
 
@@ -213,30 +240,24 @@ mod tests {
         }
         let entries = NodeEntry::slice_from_bytes(&bytes).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1].account[..], bytes[96..128]);
-        assert_eq!(entries[1].x[..], bytes[128..160]);
-        assert_eq!(entries[1].y[..], bytes[160..192]);
+        assert_eq!(entries[1].member_id(), 0x4746_4544);
+        assert_eq!(entries[1].x[..], bytes[72..104]);
+        assert_eq!(entries[1].y[..], bytes[104..136]);
 
-        assert!(NodeEntry::slice_from_bytes(&bytes[..95]).is_none());
+        assert!(NodeEntry::slice_from_bytes(&bytes[..67]).is_none());
         assert_eq!(NodeEntry::slice_from_bytes(&[]).unwrap().len(), 0);
     }
 
-    fn live(account: u8) -> NodeEntry {
-        NodeEntry {
-            account: [account; 32],
-            ..NodeEntry::default()
-        }
+    fn live(id: u32) -> NodeEntry {
+        NodeEntry::new(id, [id as u8 + 1; 32], [9; 32])
     }
 
-    /// A view over `nodes` and `providers`, each segment's count its table's length.
-    fn view<'a>(nodes: &'a [NodeEntry], providers: &'a [NodeEntry]) -> RegistryView<'a> {
+    fn view(nodes: &[NodeEntry]) -> RegistryView<'_> {
         RegistryView {
             version: 0,
-            node_count: nodes.len() as u16,
-            provider_count: providers.len() as u16,
+            node_count: nodes.len() as u8,
             redundancy_buffer: 0,
             nodes,
-            providers,
         }
     }
 
@@ -245,7 +266,7 @@ mod tests {
         let nodes = [live(1), live(2), live(3), live(4)];
         let view = RegistryView {
             node_count: 3,
-            ..view(&nodes, &[])
+            ..view(&nodes)
         };
         assert!(view.signer(2).is_ok());
         assert_eq!(view.signer(3), Err(AttestationError::InvalidSignersBitmap));
@@ -259,12 +280,12 @@ mod tests {
 
     #[test]
     fn a_hole_is_not_a_signer_and_keeps_the_other_slots_in_place() {
-        let nodes = [live(1), NodeEntry::default(), live(3), live(4)];
-        let view = view(&nodes, &[]);
-        assert_eq!(view.signer(0).unwrap().account, [1; 32]);
+        // Member id 0 is a real member, so the id does not decide what a hole is.
+        let nodes = [live(0), NodeEntry::default(), live(3), live(4)];
+        let view = view(&nodes);
+        assert_eq!(view.signer(0).unwrap().member_id(), 0);
         assert_eq!(view.signer(1), Err(AttestationError::InvalidSignersBitmap));
-        assert_eq!(view.signer(2).unwrap().account, [3; 32]);
-        assert_eq!(view.signer(3).unwrap().account, [4; 32]);
+        assert_eq!(view.signer(2).unwrap().member_id(), 3);
 
         assert_eq!(view.live_count(), 3);
         assert_eq!(view.live_slots().as_slice(), &[0, 2, 3]);
@@ -272,96 +293,76 @@ mod tests {
         assert_eq!(view.live_slots().slot(3), None);
     }
 
-    /// The provider table with one live record per listed slot and holes elsewhere: slot `p` at
-    /// index `p`, so slot 0 (reserved) is a hole.
-    fn providers(slots: &[usize]) -> Vec<NodeEntry> {
-        let mut table = Vec::new();
-        for slot in slots {
-            if table.len() <= *slot {
-                table.resize(slot + 1, NodeEntry::default());
-            }
-            table[*slot] = live(200 + *slot as u8);
-        }
-        table
-    }
-
     #[test]
-    fn provider_bits_map_into_the_provider_table_with_no_node_padding() {
-        let nodes = [live(1), NodeEntry::default(), live(3)];
-        let providers = providers(&[1, 2]);
-        let view = view(&nodes, &providers);
-        // Three node slots and three provider slots (0 reserved): six records, not 67.
-        assert_eq!((view.node_count, view.provider_count), (3, 3));
-        assert_eq!(view.live_count(), 2);
-        assert_eq!(view.live_slots().as_slice(), &[0, 2]);
-        assert_eq!(
-            view.signer(PROVIDER_BIT_BASE + 1).unwrap().account,
-            [201; 32]
-        );
-        assert_eq!(
-            view.signer(PROVIDER_BIT_BASE + 2).unwrap().account,
-            [202; 32]
-        );
-        // A node bit past the node segment does not reach into the provider table.
-        for bit in [3, 4, NODE_SLOTS - 1] {
-            assert_eq!(
-                view.signer(bit),
-                Err(AttestationError::InvalidSignersBitmap)
-            );
+    fn a_vacant_record_is_read_from_every_byte_of_x() {
+        assert!(NodeEntry::new(7, [0; 32], [1; 32]).is_vacant());
+        for i in 0..32 {
+            let mut x = [0; 32];
+            x[i] = 1;
+            assert!(!NodeEntry::new(0, x, [0; 32]).is_vacant(), "byte {i}");
         }
     }
 
     #[test]
-    fn a_hole_is_refused_in_the_provider_segment_too() {
-        let nodes = [live(1)];
-        let providers = providers(&[2]);
-        let view = view(&nodes, &providers);
-        // Slot 0 (reserved) and slot 1 are holes inside the table, slot 3 is past its end.
-        for bit in [
-            PROVIDER_BIT_BASE,
-            PROVIDER_BIT_BASE + 1,
-            PROVIDER_BIT_BASE + 3,
-            255,
+    fn a_view_without_a_table_reads_as_a_registry_without_holes() {
+        for (count, live) in [(0, 0), (12, 12), (64, 64), (200, 64)] {
+            let view = RegistryView {
+                node_count: count,
+                ..view(&[])
+            };
+            assert_eq!(view.live_count(), live);
+        }
+        let full = [live(1); NODE_SLOTS];
+        assert_eq!(view(&full).live_count(), 64);
+        assert!(view(&full).signer(63).is_ok());
+        assert!(view(&full).signer(64).is_err());
+    }
+
+    fn key(active_from: u64, revoked_at: u64) -> ProviderKey {
+        ProviderKey {
+            key_id: 5,
+            member_id: 2,
+            x: [1; 32],
+            y: [2; 32],
+            active_from,
+            revoked_at,
+        }
+    }
+
+    #[test]
+    fn a_provider_key_is_active_from_its_first_second_until_the_one_it_was_revoked() {
+        use AttestationError::{ProviderKeyNotActive, ProviderKeyRevoked};
+        for (active_from, revoked_at, ts, want) in [
+            (10, 0, 9, Err(ProviderKeyNotActive)),
+            (10, 0, 10, Ok(())),
+            (10, 0, u64::MAX, Ok(())),
+            (10, 20, 19, Ok(())),
+            (10, 20, 20, Err(ProviderKeyRevoked)),
+            (10, 20, 21, Err(ProviderKeyRevoked)),
+            // Revoked in the second it became active, or before: it never signs.
+            (10, 10, 10, Err(ProviderKeyRevoked)),
+            (10, 5, 9, Err(ProviderKeyNotActive)),
+            (10, 5, 10, Err(ProviderKeyRevoked)),
         ] {
+            let got = key(active_from, revoked_at).check_active_at(ts);
+            assert_eq!(got, want, "[{active_from}, {revoked_at}) at {ts}");
+        }
+    }
+
+    #[test]
+    fn the_passed_key_must_be_the_named_one() {
+        let key = key(0, 0);
+        assert_eq!(named_provider_key(0, None), Ok(None));
+        assert_eq!(named_provider_key(5, Some(&key)), Ok(Some(&key)));
+        assert_eq!(
+            named_provider_key(0, Some(&key)),
+            Err(AttestationError::UnexpectedProviderKey)
+        );
+        for passed in [None, Some(&key)] {
             assert_eq!(
-                view.signer(bit),
-                Err(AttestationError::InvalidSignersBitmap)
+                named_provider_key(6, passed),
+                Err(AttestationError::UnknownProviderKey)
             );
         }
-        assert_eq!(
-            view.signer(PROVIDER_BIT_BASE + 2).unwrap().account,
-            [202; 32]
-        );
-        // The provider count bounds the table like the node count does.
-        let short = RegistryView {
-            provider_count: 2,
-            ..view
-        };
-        assert_eq!(
-            short.signer(PROVIDER_BIT_BASE + 2),
-            Err(AttestationError::InvalidSignersBitmap)
-        );
-        // A node hole is refused as before.
-        assert_eq!(view.signer(5), Err(AttestationError::InvalidSignersBitmap));
-    }
-
-    #[test]
-    fn without_a_member_table_node_slots_stop_at_the_provider_segment() {
-        let view = RegistryView {
-            node_count: 100,
-            ..view(&[], &[])
-        };
-        assert_eq!(view.live_count(), NODE_SLOTS as u32);
-        assert_eq!(view.live_slots().slot(NODE_SLOTS - 1), Some(NODE_SLOTS - 1));
-        assert_eq!(view.live_slots().slot(NODE_SLOTS), None);
-    }
-
-    #[test]
-    fn without_a_member_table_every_slot_is_live() {
-        let view = RegistryView {
-            node_count: 5,
-            ..view(&[], &[])
-        };
-        assert_eq!(view.live_slots().as_slice(), &[0, 1, 2, 3, 4]);
     }
 }

@@ -18,23 +18,17 @@ pub enum AttestationError {
         error("malformed signature component (e.g. non-canonical Schnorr scalar)")
     )]
     InvalidSignature,
-    /// `popcount(signers_bitmap) < signatures_required`, or `signatures_required == 0`.
+    /// Fewer signers, nodes plus the provider, than `signatures_required`, or
+    /// `signatures_required == 0`.
     #[cfg_attr(
         feature = "thiserror",
-        error("insufficient signers: popcount(signers_bitmap) < signatures_required")
+        error("insufficient signers: fewer than signatures_required")
     )]
     InsufficientSigners,
-    /// `signers_bitmap` is not a subset of the derived selection bitmap.
+    /// `node_bitmap` is empty, or a set bit names no live node slot of the registry version.
     #[cfg_attr(
         feature = "thiserror",
-        error("signers_bitmap is not a subset of the derived selection bitmap")
-    )]
-    SignersNotSubsetOfSelection,
-    /// Empty bitmap, more than one provider bit, bits set outside `[0, node_count)` or the
-    /// registry's member table, or a set bit (node or provider) on a hole.
-    #[cfg_attr(
-        feature = "thiserror",
-        error("invalid signers_bitmap (empty, more than one provider bit, or bits outside the registry)")
+        error("invalid node_bitmap (empty, or a bit without a live node)")
     )]
     InvalidSignersBitmap,
     /// Selection derivation failed (bad parameters or sampling did not converge).
@@ -65,11 +59,29 @@ pub enum AttestationError {
         error("registry version was retired before the round's timestamp")
     )]
     RegistryRetired,
-    /// The attestation verifies, but no set provider bit names the required provider.
+    /// The attestation names a provider key and the caller has no record of that key.
+    #[cfg_attr(feature = "thiserror", error("unknown provider key"))]
+    UnknownProviderKey,
+    /// The round is dated before the provider key became active.
     #[cfg_attr(
         feature = "thiserror",
-        error("no set provider bit names the required provider")
+        error("the provider key was not active yet at the round's timestamp")
     )]
+    ProviderKeyNotActive,
+    /// The round is dated in or after the second the provider key was revoked.
+    #[cfg_attr(
+        feature = "thiserror",
+        error("the provider key was revoked by the round's timestamp")
+    )]
+    ProviderKeyRevoked,
+    /// A provider key record was passed with an attestation that names no provider key.
+    #[cfg_attr(
+        feature = "thiserror",
+        error("a provider key was passed, but the attestation names none")
+    )]
+    UnexpectedProviderKey,
+    /// The attestation verifies, but the required provider did not sign it.
+    #[cfg_attr(feature = "thiserror", error("the required provider did not sign"))]
     ProviderAbsent,
 }
 

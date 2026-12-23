@@ -5,28 +5,30 @@ Framework-independent Rust verifier for Molpha updates, compatible with Solana p
 
 The downstream Solana program (or any other consumer) owns registry account types and I/O. By default this crate only takes plain data — no Anchor, Pinocchio, or `AccountInfo` dependency.
 
-If you *are* on Solana and would rather not write the account plumbing, the opt-in [`solana` feature](#account-path-solana-feature) takes the program's `Registry` account as `&AccountInfo` and does it for you. Each registry member record carries the node's secp256k1 key, so no `Node` accounts are needed.
+If you *are* on Solana and would rather not write the account plumbing, the opt-in [`solana` feature](#account-path-solana-feature) takes the program's `Registry` account, and for a provider round its `ProviderKey` account, as `&AccountInfo` and does it for you. Each registry record carries the node's secp256k1 key, so no `Node` accounts are needed.
 
 ## What it verifies
 
-Given an [`Attestation`](src/payload.rs) (payload plus [`SchnorrSignature`](src/payload.rs)) and the [`RegistryView`](src/state.rs) of the registry snapshot it names, verification:
+Given an [`Attestation`](src/payload.rs) (payload plus [`SchnorrSignature`](src/payload.rs)), the [`RegistryView`](src/state.rs) of the registry snapshot it names and, if a data provider co-signed, the [`ProviderKey`](src/state.rs) it names, verification:
 
-1. Requires `attestation.payload.registry_version == registry.version`
-2. Rejects an invalid / zero aggregate scalar `s`
-3. Enforces `popcount(signers_bitmap) ≥ signatures_required` (a provider bit counts like a node, `signatures_required == 0` never verifies, and more than one provider bit in `[64, 256)` is `InvalidSignersBitmap`), and that every set bit, node or provider, is a live slot of the snapshot (in range, not a hole)
-4. Reconstructs the coalition key `Σ X_i` from the snapshot's member keys (`registry.nodes[bit]` for every set bit, providers included), normalizing it with a field inversion or [checking a supplied affine key](#supplying-the-coalition-key)
-5. Hashes the message (`MOLPHA_MESSAGE_V1` domain, 141-byte preimage) over `value`, `source_id`, registry version, threshold, timestamp (unix milliseconds) and the signers bitmap
-6. Recovers the commitment address via the Schnorr→ECDSA trick and matches `commitment`
+1. Rejects an invalid / zero aggregate scalar `s` or a zero `commitment`
+2. Enforces the quorum: at least one node, `signatures_required > 0`, and node signers plus the provider ≥ `signatures_required`
+3. Requires `attestation.payload.registry_version == registry.version`
+4. For a provider round, requires that the key was active at the round's timestamp: `active_from ≤ ts < revoked_at`, in seconds
+5. Requires that every bit of `node_bitmap` is a live slot of the snapshot (in range, not a hole)
+6. Reconstructs the coalition key `Σ X_i` over the node keys (`registry.nodes[bit]`) and the provider key, normalizing it with a field inversion or [checking a supplied affine key](#supplying-the-coalition-key), hashes the message (`MOLPHA_MESSAGE_V2` domain, 121 bytes) over the payload, `node_bitmap` and `provider_key_id`, then recovers the commitment address via the Schnorr→ECDSA trick and matches `commitment`
 
 Checks run cheapest-first, so a malformed attestation is rejected before it costs a curve operation.
 
-**Selection is not part of verification.** Any `signatures_required` registered members may sign; the verifier no longer requires `signers ⊆ selection`. The committee (`derive_selection_bitmap`, `MOLPHA_SELECTION_V1`) is a load-balancing device: gateways and nodes use it to decide who runs a round, and a program uses it to police that (slashing unsolicited signers) and to track activity (who was selected, who signed). [`derive_selection_bitmap`](src/selection.rs) and [`verify_selection`](src/selection.rs) remain for those callers.
+**Selection is not part of verification.** Any registered nodes may sign; the verifier no longer requires `signers ⊆ selection`. The committee (`derive_selection_bitmap`, `MOLPHA_SELECTION_V1`) is a load-balancing device: gateways and nodes use it to decide who runs a round, and a program uses it to police that (slashing unsolicited signers) and to track activity (who was selected, who signed). [`derive_selection_bitmap`](src/selection.rs) and [`verify_selection`](src/selection.rs) remain for those callers.
 
-**Slots are stable.** Removing a node leaves a hole (an all-zero `NodeEntry`) instead of moving the last member into its slot, so a member keeps its signer bit for as long as it is in a snapshot. `RegistryView::node_count` is the number of node slots and `provider_count` the number of provider slots, each holes included; `RegistryView::live_count()` / `live_slots()` count the live **node** members. Selection draws over the live nodes and maps each drawn rank to that node's slot, so a registry without holes selects exactly as before.
+**Slots are stable.** Removing a node leaves a hole (an all-zero `NodeEntry`) instead of moving the last node into its slot, so a node keeps its signer bit for as long as it is in a snapshot. `RegistryView::node_count` is the number of node slots, holes included; `live_count()` / `live_slots()` count the live nodes. Selection draws over the live nodes and maps each drawn rank to that node's slot.
 
-**Nodes and provider signers share the 256 bits.** Bits `[0, 64)` (`NODE_SLOTS`) are operator nodes. Bits `[64, 256)` are provider signers: provider slot `p` is bit `64 + p`, stored in a second table after the nodes (`providers[p]`), so a provider costs one record and no padding up to bit 64. A provider's key joins the aggregate, so a set provider bit proves the provider signed that exact attestation. It counts toward `signatures_required` (at most one provider bit per attestation, so a provider round is `signatures_required - 1` nodes plus the provider), but selection never sees provider records: [`node_quorum`](src/selection.rs) is the committee size of an attestation, and `attestation_selection` / `verify_selection` draw by it. `verify` cannot tell which provider a source names, so any registered provider's bit counts on any source; a consumer that cares pins the provider with `verify_provenance`. [`verify_provenance`](src/verify.rs) (and `solana::verify_provenance`, which derives the member PDA `["molpha_member", u32le id]`) runs `verify` and then requires a set provider bit whose record account is the named provider, else `AttestationError::ProviderAbsent`. There is no function that reads a provider bit off an unverified signature.
+**Providers are not in the registry.** A provider key has a permanent number, and an attestation names it in `provider_key_id` (0 = none). A number never changes its key, so a round signed with an old key verifies for good. The key joins the aggregate, so a valid signature proves that its holder signed that exact attestation. It counts toward `signatures_required` like one node: a provider round is `signatures_required - 1` nodes plus the provider. Selection never sees providers: [`node_quorum`](src/selection.rs) is the committee size, and `verify_selection` draws by it.
 
-Signer keys come only from the immutable, version-addressed snapshot, so the caller supplies no per-signer data. A signing-key rotation publishes a new snapshot with the new key at the same index; an older snapshot keeps the key that signed under it. Node status is not part of the snapshot either: a node deactivated in a later version remains valid evidence for that historical snapshot.
+`verify` cannot tell which provider a source names, so any registered provider's key counts on any source. A consumer that cares pins the provider with [`verify_provenance`](src/verify.rs), which runs `verify` and then requires that the key belongs to the given member id, else `AttestationError::ProviderAbsent`. Pin the member id, not the key number: the number changes when the provider rotates. There is no function that reads the provider off an unverified signature.
+
+**The registry and the provider keys are independent.** A node's key comes only from the immutable snapshot, so a rotation publishes a new snapshot with the new key in the same slot, and an older snapshot keeps the key that signed under it. A provider's key is valid for its own span of time and publishes no snapshot. How other chains follow both is in [docs/registry-sync.md](docs/registry-sync.md).
 
 ### `AttestationPayload`
 
@@ -52,31 +54,40 @@ Aggregate signature material, passed separately from the payload:
 | --- | --- | --- |
 | `agg_sig_s` | `[u8; 32]` | Aggregate Schnorr scalar `s` |
 | `commitment` | `[u8; 20]` | Ethereum address of nonce point `R` |
-| `signers_bitmap` | `[u8; 32]` | bitmap (big-endian) |
+| `node_bitmap` | `u64` | Node signers: bit `i` is node slot `i` |
+| `provider_key_id` | `u32` | The provider key that co-signed, 0 for none |
+
+64 bytes in Borsh.
 
 ### `RegistryView`
 
-Immutable, version-addressed snapshot view. `nodes` and `providers` are borrowed, so on-chain callers can view the account's two tables in place ([`NodeEntry::slice_from_bytes`](src/state.rs)):
+Immutable, version-addressed snapshot view. `nodes` is borrowed, so on-chain callers can view the account's table in place ([`NodeEntry::slice_from_bytes`](src/state.rs)):
 
 | Field | Type | Notes |
 | --- | --- | --- |
 | `version` | `u32` | Must match `attestation.payload.registry_version` |
-| `node_count` | `u16` | Node slots, holes included (at most 64 on chain; see `live_count()`, which counts live nodes) |
-| `provider_count` | `u16` | Provider slots, holes included (slot 0 is reserved) |
-| `redundancy_buffer` | `u8` | Passed through to selection / threshold checks |
+| `node_count` | `u8` | Node slots, holes included, at most `NODE_SLOTS` (64) |
+| `redundancy_buffer` | `u8` | Used by selection only |
 | `nodes` | `&[NodeEntry]` | Node slots in order; only `nodes[..node_count]` is used, a vacant (all-zero) entry is a hole. Selection-only callers may pass `&[]`, which reads as a registry without holes |
-| `providers` | `&[NodeEntry]` | Provider slots in order; only `providers[..provider_count]` is used. Bit `64 + p` is `providers[p]` |
 
 ### `NodeEntry`
 
-One registry member, `repr(C)` and laid out exactly like the program's 96-byte member record, so account data can be reinterpreted in place. Bit `i < 64` of a signers bitmap is `nodes[i]`, bit `64 + p` is `providers[p]`:
+One node, `repr(C)` and laid out exactly like the program's 68-byte record, so account data can be reinterpreted in place:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `account` | `[u8; 32]` | Node account pubkey |
+| `id` | `[u8; 4]` | Member id, little-endian; read it with `member_id()` |
 | `x` / `y` | `[u8; 32]` | Affine secp256k1 coordinates (big-endian) |
 
-Cap: `MAX_REGISTRY_NODES` (256), the width of the signers bitmap. A snapshot's table holds as many records as its account has room for, which the Molpha program makes exactly its member count.
+### `ProviderKey`
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `key_id` | `u32` | The number an attestation names, from 1 |
+| `member_id` | `u32` | The provider; 0 (`MOLPHA_SIGNER_ID`) is the Molpha signer |
+| `x` / `y` | `[u8; 32]` | Affine secp256k1 coordinates (big-endian) |
+| `active_from` | `u64` | First second the key is valid |
+| `revoked_at` | `u64` | First second it no longer is, 0 while not revoked |
 
 ## Install
 
@@ -101,20 +112,19 @@ molpha-verifier = "0.4"
 ```rust
 use molpha_verifier::{verify, Attestation, NodeEntry, RegistryView};
 
-// `nodes` / `providers`: the snapshot's two tables, one NodeEntry (account + key) per slot.
+// `nodes`: the snapshot's table, one NodeEntry (member id + key) per slot.
 let registry = RegistryView {
     version: attestation.payload.registry_version,
     node_count,
-    provider_count,
     redundancy_buffer,
     nodes: &nodes,
-    providers: &providers,
 };
+// `provider_key`: Option<ProviderKey>, the record of `attestation.signature.provider_key_id`.
 // The coalition key is optional; `None` normalizes with a field inversion.
-verify(&attestation, &registry, None)?;
+verify(&attestation, &registry, provider_key.as_ref(), None)?;
 ```
 
-The caller must owner-check and deserialize the registry account; this crate binds each set bit to `registry.nodes[bit]` and runs crypto. `resolve_signers(&registry, &bitmap)` returns the keys of a bitmap's signers, for example to compute a coalition key off-chain.
+The caller must owner-check and deserialize the accounts; this crate binds each set bit to `registry.nodes[bit]`, checks that `provider_key` is the named one, and runs crypto. `resolve_signers(&registry, &signature, provider_key)` returns the signers' keys, for example to compute a coalition key off-chain.
 
 ### Node key registration
 
@@ -163,33 +173,35 @@ version bump between signing and landing does not invalidate the signatures.
 
 ### Account path (`solana` feature)
 
-With the `solana` feature the crate reads the account itself — hand it the `Registry` account and it does the rest. No `Node` accounts are passed or parsed:
+With the `solana` feature the crate reads the accounts itself: the `Registry` account, and the `ProviderKey` account if and only if the attestation names a provider key:
 
 ```rust
-use molpha_verifier::solana::verify_attestation;
+use molpha_verifier::solana::{provider_key_address, verify_attestation};
 
+// Clients find the account at `provider_key_address(attestation.signature.provider_key_id)`.
 verify_attestation(
     &attestation,
-    &registry_account,   // &AccountInfo
-    Some(&coalition_key), // or None
+    &registry_account,             // &AccountInfo
+    provider_key_account.as_ref(), // Option<&AccountInfo>
+    Some(&coalition_key),          // or None
 )?;
 ```
 
 Anchor accounts are an 8-byte discriminator plus Borsh (or, for `zero_copy`, `repr(C)`), so no `anchor-lang` dependency is needed to read them: Anchor consumers pass `to_account_info()`, native programs pass their `AccountInfo`s directly.
 
-The account is checked before any field is trusted:
+The accounts are checked before any field is trusted:
 
-| Check | Registry |
-| --- | --- |
-| Owner is Molpha `PROGRAM_ID` | ✓ |
-| Anchor discriminator | `sha256("account:Registry")[..8]` |
-| Shape | `REGISTRY_HEADER_LEN` (72) bytes, then a whole number of 96-byte member records, at most `MAX_REGISTRY_NODES`; `node_count` (u8 at 28) at most 64, `provider_count` (u8 at 29) at most 192, and both tables within that capacity |
-| Body decode | fixed offsets (`zero_copy`): header fields, then the member table |
-| Not retired (`verify_attestation` only) | the version's grace window had not ended by the round's timestamp in seconds: `grace_active_until` is `0` or `> ts` (`RegistryAccount::retired_by`) |
+| Check | `Registry` | `ProviderKey` |
+| --- | --- | --- |
+| Owner is Molpha `PROGRAM_ID` | ✓ | ✓ |
+| Anchor discriminator | `sha256("account:Registry")[..8]` | `sha256("account:ProviderKey")[..8]` |
+| Shape | `REGISTRY_HEADER_LEN` (64) bytes, then a whole number of 68-byte node records, at most 64; `node_count` within that capacity | exactly 105 bytes |
+| Identity | `version` is the attestation's | `key_id` is the attestation's |
+| Time (not on the dispute path) | the version's grace window had not ended by the round's timestamp in seconds: `grace_active_until` is `0` or `> ts` (`RegistryAccount::retired_by`) | `active_from ≤ ts`, and `revoked_at` is `0` or `> ts` |
 
-A superseded version keeps verifying rounds for its grace window only, so after a node rotates its key the old key stops verifying new rounds when that window ends; `verify_attestation` fails with `AttestationError::RegistryRetired`. A round dated slightly before the version was created is not refused, because the round's stamp and the chain clock that dates versions can disagree by a few seconds (`RegistryAccount::is_active_at` applies the program's full rule if you want it). The dispute path does not check this: evidence signed under any version stays verifiable here, and how late it may be filed is the program's policy (Molpha's closes one settlement window after the version's grace ends). Freshness of the round itself (`maxAge`) remains the caller's policy.
+A superseded version keeps verifying rounds for its grace window only, so after a node rotates its key the old key stops verifying new rounds when that window ends; `verify_attestation` fails with `AttestationError::RegistryRetired`. A round dated slightly before the version was created is not refused, because the round's stamp and the chain clock that dates versions can disagree by a few seconds (`RegistryAccount::is_active_at` applies the program's full rule if you want it). The dispute path checks no times: evidence signed under any version, with any provider key, stays verifiable here, and how late it may be filed is the program's policy (Molpha's closes one settlement window after the version's grace ends). Freshness of the round itself (`maxAge`) remains the caller's policy.
 
-The two tables are the tail of the account (nodes, then providers) and its capacity comes from the account length (`registry_account_len(capacity)`), so a program that grows or shrinks the table needs no verifier release. The Molpha program sizes each snapshot to exactly its members, from 32 bytes for an empty registry to 24,608 for a full one; records past the two tables are never read. Signer keys are validated as curve points when they are summed. Node **status is not part of the snapshot** — a node deactivated in a later version remains valid evidence for a historical snapshot.
+The node table is the tail of the account and its capacity comes from the account length (`registry_account_len(capacity)`). The Molpha program sizes each snapshot to exactly its slots, up to 4,416 bytes; records past `node_count` are never read. Signer keys are validated as curve points when they are summed.
 
 Errors come back as [`solana::AccountError`](src/solana.rs), which wraps `AttestationError` so one `?` covers both account I/O and crypto. `From<AccountError> for ProgramError` maps to `ProgramError::Custom(ERROR_CODE_BASE + n)`, based at `0x4D4F_0000` — outside Anchor's reserved *and* `6000+` user ranges, so it never collides with a consumer's own codes.
 
@@ -205,7 +217,8 @@ use anchor_lang::prelude::*;
 use molpha_verifier::{solana::verify_attestation, Attestation};
 
 pub fn submit(ctx: Context<Submit>, attestation: Attestation) -> Result<()> {
-    verify_attestation(&attestation, ctx.accounts.registry.as_ref(), None)?;
+    let provider_key = ctx.accounts.provider_key.as_ref().map(|a| a.to_account_info());
+    verify_attestation(&attestation, ctx.accounts.registry.as_ref(), provider_key.as_ref(), None)?;
     Ok(())
 }
 ```
@@ -227,7 +240,8 @@ Composable pieces, when the one-call form is too coarse:
 
 | Item | Role |
 | --- | --- |
-| `RegistryAccount::load` | Borrowed registry account; `view()` exposes a zero-copy `RegistryView` tied to the borrow, `nodes()` the member table in place |
+| `RegistryAccount::load` | Borrowed registry account; `view()` exposes a zero-copy `RegistryView` tied to the borrow, `nodes()` the node table in place |
+| `load_provider_key` | A checked, owned `ProviderKey` |
 
 ### Dispute path
 
@@ -237,8 +251,9 @@ For instructions that verify an aggregate signature over an arbitrary message ha
 use molpha_verifier::verify_aggregate_over_hash_resolved;
 
 // Ok(true) = valid, Ok(false) = invalid (slashable), Err = malformed input. Signer keys come
-// from the registry snapshot the evidence names.
-let valid = verify_aggregate_over_hash_resolved(&registry, &signature, &message_hash, None)?;
+// from the registry snapshot and the provider key the evidence names.
+let valid =
+    verify_aggregate_over_hash_resolved(&registry, &signature, provider_key, &message_hash, None)?;
 ```
 
 Over keys that are not in a registry snapshot, `verify_aggregate_over_hash` takes the signers' `(x, y)` keys directly. A single node's key is a coalition of one: `verify_aggregate_over_hash_with_coalition_key(.., &[key], &CoalitionKey { x, y })`.
@@ -268,31 +283,20 @@ instruction data. `coalition_key(&signers)` computes it off-chain.
 use molpha_verifier::{coalition_key, resolve_signers, verify};
 
 // off-chain, or any library's point sum over the signers' keys
-let signers = resolve_signers(&registry, &attestation.signature.signers_bitmap)?;
+let signers = resolve_signers(&registry, &attestation.signature, provider_key)?;
 let key = coalition_key(&signers)?;
-verify(&attestation, &registry, Some(&key))?;
+verify(&attestation, &registry, provider_key, Some(&key))?;
 ```
 
-## Migrating from 0.3
+## Upgrading
 
-0.4 matches a program in which every registry version stores its members' keys, and a node can rotate its key. Accounts in the 0.3 layout fail with `InvalidRegistryAccount`, so upgrade together with the program.
+The signed message, the signature's fields and the account layouts changed together, so upgrade with the program. An attestation signed for an earlier release does not verify, and accounts in an earlier layout fail with `InvalidRegistryAccount`.
 
-- **No signer accounts.** Signer keys come from the registry version. Drop the `Node` accounts you passed after the registry.
-- `solana::verify_attestation(att, registry, Option<&CoalitionKey>)` replaces `verify_attestation` and `verify_attestation_with_coalition_key`, and now refuses a version retired before the round (see above).
-- `solana::verify_aggregate_over_hash_accounts(registry, &signature, hash, version, Option<&CoalitionKey>)` replaces both dispute adapters.
-- `verify(att, &registry, Option<&CoalitionKey>)` resolves signers from the view; `verify_with_coalition_key` is gone.
-- `resolve_signers(&registry, bitmap)` and `verify_aggregate_over_hash_resolved(registry, sig, hash, Option<&CoalitionKey>)` take no `NodeEntry` slice.
-- `RegistryView.nodes` is `&[NodeEntry]`, and `NodeEntry` is one member record `(node, x, y)`.
-- Removed:
-  - `resolve_intersected_signers`, `IntersectedResolution` and `verify_attestation_resolved*`
-  - `solana::resolve_signers_accounts` and `resolve_intersected_signers_accounts`
-  - `NodeEntry::load` and the `NODE_*` constants
-  - `REGISTRY_ACCOUNT_LEN`: use `registry_account_len(capacity)` and `REGISTRY_HEADER_LEN`
-- Errors:
-  - removed: `AttestationError::{SignerCountMismatch, MissingSignerAccount}` and `AccountError::{InvalidNodeAccount, InvalidNodePda}`
-  - added: `AttestationError::RegistryRetired`
-  - `AccountError` codes 0–4 are unchanged.
-- New: key rotation proofs (`verify_key_rotation`, `key_rotation_digest`, `KeyRotationProof`).
+- `SchnorrSignature.signers_bitmap` is now `node_bitmap: u64` and `provider_key_id: u32`.
+- `verify`, `verify_provenance`, `verify_aggregate_over_hash_resolved` and their `solana` forms take the provider key, or its account, as an extra `Option`.
+- `verify_provenance` takes the provider's member id (`u32`) in every form.
+- `RegistryView` has no provider table, and `NodeEntry` holds a member id instead of an account address.
+- `Bitmap` is a `u64`; `MAX_REGISTRY_NODES`, `PROVIDER_BIT_BASE` and `MAX_PROVIDER_SLOTS` are gone.
 
 ## Modules
 
@@ -303,12 +307,13 @@ verify(&attestation, &registry, Some(&key))?;
 | `verify` | High-level verify, coalition reconstruction, dispute helpers |
 | `onchain` | Snapshot signer resolution (`resolve_signers`) and registry-keyed dispute verification |
 | `selection` | Deterministic selection bitmap (`MOLPHA_SELECTION_V1`, 1 s window index) |
-| `message` | Molpha message hash (`MOLPHA_MESSAGE_V1`) |
-| `bitmap` | [`Bitmap`] (256-bit set) and deterministic group sampling |
+| `message` | Molpha message hash (`MOLPHA_MESSAGE_V2`) |
+| `bitmap` | [`Bitmap`] (64 node bits) and deterministic group sampling |
 | `coalition` | secp256k1 point sum accumulator and the `CoalitionKey` input |
 | `scalar` | Schnorr→ECDSA inputs, ETH address from pubkey |
-| `state` | Framework-agnostic snapshot view (`RegistryView`, `NodeEntry`, `MAX_REGISTRY_NODES`) |
-| `solana` | *(feature-gated)* `AccountInfo` adapter — owner / discriminator / shape checks, registry decode |
+| `state` | Framework-agnostic records (`RegistryView`, `NodeEntry`, `ProviderKey`) |
+| `registry_sync` | How other chains follow the registry and the provider keys ([docs/registry-sync.md](docs/registry-sync.md)) |
+| `solana` | *(feature-gated)* `AccountInfo` adapter — owner / discriminator / shape checks, account decode |
 | `error` | `AttestationError` — map at the program call boundary |
 
 ## Features

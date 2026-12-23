@@ -45,7 +45,11 @@ impl AttestationPayload {
 pub struct SchnorrSignature {
     pub agg_sig_s: [u8; 32],
     pub commitment: [u8; 20],
-    pub signers_bitmap: [u8; 32],
+    /// Node signers: bit `i` is node slot `i` of the registry version.
+    pub node_bitmap: u64,
+    /// The provider key that co-signed, or 0 for none. Solana gives every provider key its own
+    /// number, starting at 1, and never uses a number twice.
+    pub provider_key_id: u32,
 }
 
 /// Payload plus aggregate Schnorr signature.
@@ -66,7 +70,11 @@ pub struct Attestation {
 impl Attestation {
     /// Message hash the aggregate signature must verify over.
     pub fn message_hash(&self) -> [u8; 32] {
-        compute_message_hash(&self.payload, self.signature.signers_bitmap)
+        compute_message_hash(
+            &self.payload,
+            self.signature.node_bitmap,
+            self.signature.provider_key_id,
+        )
     }
 }
 
@@ -92,8 +100,8 @@ mod tests {
     #[test]
     fn fixture_signature_borsh_roundtrip() {
         let decoded = SchnorrSignature::try_from_slice(&SIGNATURE_BORSH).expect("decode signature");
-        assert_eq!(decoded.signers_bitmap[30], 0x0f);
-        assert_eq!(decoded.signers_bitmap[31], 0xa8);
+        assert_eq!(decoded.node_bitmap, 0x0fa8);
+        assert_eq!(decoded.provider_key_id, 0);
 
         let encoded = borsh::to_vec(&decoded).expect("encode signature");
         assert_eq!(encoded.as_slice(), SIGNATURE_BORSH.as_slice());
